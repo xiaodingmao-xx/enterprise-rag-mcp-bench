@@ -52,9 +52,7 @@ class IngestionService:
                 path = upload_dir / f"{job_id}_{safe_name}"
                 path.write_text(str(content), encoding="utf-8")
             else:
-                path = Path(str(file_path))
-                if not path.is_file():
-                    raise APIError("INGESTION_FAILED", "The ingestion source file was not found")
+                path = self._resolve_ingestable_path(str(file_path), queue)
             queue_job_id = await asyncio.to_thread(
                 functools.partial(
                     queue.submit_file,
@@ -76,6 +74,38 @@ class IngestionService:
             self._jobs[job_id]["status"] = "failed"
             raise APIError("INGESTION_FAILED", "Unable to create ingestion job") from exc
         return dict(self._jobs[job_id])
+
+    @staticmethod
+    def _resolve_ingestable_path(file_path: str, queue: Any) -> Path:
+        """Resolve ``file_path`` to a real file inside the upload directory.
+
+        Without this check the endpoint is a server-side file read: any
+        authenticated tenant could submit ``config/settings.yaml`` or ``.env``
+        and then retrieve the credentials back out through an ordinary query.
+        The upload directory is the same root the inline-content branch writes
+        into, so a caller wanting to ingest a server-side file stages it there.
+
+        Resolution happens before the containment test so that ``..`` segments
+        and symlinks cannot escape the root.
+        """
+        root = Path(
+            getattr(queue, "upload_dir", None) or resolve_path("./data/uploads/ingestion")
+        ).resolve()
+        try:
+            path = Path(file_path).resolve()
+        except OSError as exc:
+            raise APIError("VALIDATION_ERROR", "The ingestion source path is not valid") from exc
+
+        if not path.is_relative_to(root):
+            # Deliberately does not reveal whether the path exists: that would
+            # turn the endpoint into a filesystem oracle.
+            raise APIError(
+                "VALIDATION_ERROR",
+                "file_path must point inside the configured ingestion directory",
+            )
+        if not path.is_file():
+            raise APIError("INGESTION_FAILED", "The ingestion source file was not found")
+        return path
 
     async def get_job(self, job_id: str, context: RequestContext) -> dict[str, Any]:
         record = self._jobs.get(job_id)
