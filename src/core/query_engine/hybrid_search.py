@@ -267,14 +267,14 @@ class HybridSearch:
             trace.record_stage("query_rewrite", rewrite_result.__dict__, elapsed_ms=rewrite_result.latency_ms)
 
         # Step 1: Process query
-        _t0 = time.monotonic()
+        _t0 = time.perf_counter()
         generated_queries = list(dict.fromkeys(rewrite_result.generated_queries or [effective_query]))
         # Keep dense retrieval single-query for cost control, while allowing
         # sparse token extraction to benefit from simple multi-query expansion.
         processed_query = self._process_query(" ".join(generated_queries))
         processed_query.original_query = effective_query
         processed_query.expanded_terms = generated_queries[1:]
-        _elapsed = (time.monotonic() - _t0) * 1000.0
+        _elapsed = (time.perf_counter() - _t0) * 1000.0
         if trace is not None:
             trace.record_stage("query_processing", {
                 "method": "query_processor",
@@ -592,14 +592,14 @@ class HybridSearch:
             return None, "Dense retriever not configured"
         
         try:
-            _t0 = time.monotonic()
+            _t0 = time.perf_counter()
             results = self.dense_retriever.retrieve(
                 query=query,
                 top_k=self.config.dense_top_k,
                 filters=filters,
                 trace=trace,
             )
-            _elapsed = (time.monotonic() - _t0) * 1000.0
+            _elapsed = (time.perf_counter() - _t0) * 1000.0
             if trace is not None:
                 trace.record_stage("dense_retrieval", {
                     "method": "dense",
@@ -646,7 +646,7 @@ class HybridSearch:
             # Extract collection from filters if present
             collection = filters.get('collection') if filters else None
             
-            _t0 = time.monotonic()
+            _t0 = time.perf_counter()
             try:
                 results = self.sparse_retriever.retrieve(
                     keywords=keywords,
@@ -664,7 +664,7 @@ class HybridSearch:
                     collection=collection,
                     trace=trace,
                 )
-            _elapsed = (time.monotonic() - _t0) * 1000.0
+            _elapsed = (time.perf_counter() - _t0) * 1000.0
             if trace is not None:
                 trace.record_stage("sparse_retrieval", {
                     "method": "bm25",
@@ -716,13 +716,13 @@ class HybridSearch:
             # Only one source, no fusion needed
             return ranking_lists[0][:top_k]
         
-        _t0 = time.monotonic()
+        _t0 = time.perf_counter()
         fused = self.fusion.fuse(
             ranking_lists=ranking_lists,
             top_k=top_k,
             trace=trace,
         )
-        _elapsed = (time.monotonic() - _t0) * 1000.0
+        _elapsed = (time.perf_counter() - _t0) * 1000.0
         if trace is not None:
             trace.record_stage("fusion", {
                 "method": "rrf",

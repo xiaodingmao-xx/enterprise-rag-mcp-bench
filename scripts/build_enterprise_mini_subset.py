@@ -151,15 +151,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def configure_stdio() -> None:
-    if sys.platform != "win32":
-        return
-    if "pytest" in Path(sys.argv[0]).name.lower():
-        return
+    from scripts._console import configure_utf8_console
 
-    import io
-
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+    configure_utf8_console()
 
 
 def log_info(message: str) -> None:

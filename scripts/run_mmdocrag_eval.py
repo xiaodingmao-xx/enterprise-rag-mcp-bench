@@ -277,12 +277,12 @@ def _evaluate_mode(
     enable_generation: bool,
     judge: Any | None,
 ) -> dict[str, Any]:
-    mode_t0 = time.monotonic()
+    mode_t0 = time.perf_counter()
     query_results: list[dict[str, Any]] = []
 
     for index, test_case in enumerate(test_cases, start=1):
-        query_t0 = time.monotonic()
-        retrieval_t0 = time.monotonic()
+        query_t0 = time.perf_counter()
+        retrieval_t0 = time.perf_counter()
         retrieved_results: list[Any] = []
         error: str | None = None
         try:
@@ -295,7 +295,7 @@ def _evaluate_mode(
             )
         except Exception as exc:
             error = str(exc)
-        retrieval_latency_ms = (time.monotonic() - retrieval_t0) * 1000.0
+        retrieval_latency_ms = (time.perf_counter() - retrieval_t0) * 1000.0
 
         retrieved_ids = _chunk_ids(retrieved_results)
         relevance_type, relevant_labels = _relevance_labels(test_case)
@@ -325,11 +325,11 @@ def _evaluate_mode(
                 [f"modality_recall@{top_k}", f"image_hit@{top_k}", f"table_hit@{top_k}"]
             )
 
-        generation_t0 = time.monotonic()
+        generation_t0 = time.perf_counter()
         generated_answer = test_case.generated_answer
         if generated_answer is None and enable_generation:
             generated_answer = _generate_extractive_answer(retrieved_results)
-        generation_latency_ms = (time.monotonic() - generation_t0) * 1000.0
+        generation_latency_ms = (time.perf_counter() - generation_t0) * 1000.0
 
         contexts = _result_texts(retrieved_results)
         if judge is not None and generated_answer is not None:
@@ -377,7 +377,7 @@ def _evaluate_mode(
         else:
             metrics["citation_accuracy"] = citation_score
 
-        end_to_end_latency_ms = (time.monotonic() - query_t0) * 1000.0
+        end_to_end_latency_ms = (time.perf_counter() - query_t0) * 1000.0
         metrics["retrieval_latency_ms"] = retrieval_latency_ms
         metrics["generation_latency_ms"] = generation_latency_ms
         metrics["end_to_end_latency_ms"] = end_to_end_latency_ms
@@ -416,7 +416,7 @@ def _evaluate_mode(
         "aggregate_metrics": {
             key: round(value, 4) for key, value in aggregate_metrics.items()
         },
-        "elapsed_ms": round((time.monotonic() - mode_t0) * 1000.0, 1),
+        "elapsed_ms": round((time.perf_counter() - mode_t0) * 1000.0, 1),
         "query_results": query_results,
     }
 
@@ -509,7 +509,7 @@ def run_mmdocrag_eval(args: argparse.Namespace) -> tuple[dict[str, Any], Path, P
         "results": {},
     }
 
-    total_t0 = time.monotonic()
+    total_t0 = time.perf_counter()
     for mode in args.modes:
         report["results"][mode] = _evaluate_mode(
             mode=mode,
@@ -520,7 +520,7 @@ def run_mmdocrag_eval(args: argparse.Namespace) -> tuple[dict[str, Any], Path, P
             enable_generation=args.enable_generation,
             judge=judge,
         )
-    report["total_elapsed_ms"] = round((time.monotonic() - total_t0) * 1000.0, 1)
+    report["total_elapsed_ms"] = round((time.perf_counter() - total_t0) * 1000.0, 1)
 
     json_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2),

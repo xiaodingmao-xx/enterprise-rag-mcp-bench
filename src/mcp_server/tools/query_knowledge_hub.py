@@ -425,9 +425,9 @@ class QueryKnowledgeHubTool:
                 request_context,
             )
             query_cache = self._get_query_cache()
-            _cache_t0 = time.monotonic()
+            _cache_t0 = time.perf_counter()
             cached_response = query_cache.get(cache_key) if query_cache is not None else None
-            _cache_elapsed = (time.monotonic() - _cache_t0) * 1000.0
+            _cache_elapsed = (time.perf_counter() - _cache_t0) * 1000.0
 
             if cached_response is not None:
                 cached_response.metadata["cache_hit"] = True
@@ -474,9 +474,9 @@ class QueryKnowledgeHubTool:
             # Initialize components for collection
             # Run blocking I/O (embedding API, ChromaDB, BM25) in a thread
             # to avoid blocking the async event loop / MCP stdio transport
-            _init_t0 = time.monotonic()
+            _init_t0 = time.perf_counter()
             await asyncio.to_thread(self._ensure_initialized, effective_collection)
-            _init_elapsed = (time.monotonic() - _init_t0) * 1000.0
+            _init_elapsed = (time.perf_counter() - _init_t0) * 1000.0
             trace.record_stage("initialization", {
                 "collection": effective_collection,
                 "cold_start": _init_elapsed > 500,  # >500ms ≈ cold

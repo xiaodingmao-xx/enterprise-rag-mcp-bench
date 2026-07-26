@@ -30,10 +30,9 @@ import sys
 from pathlib import Path
 
 # Set UTF-8 encoding for Windows console
-if sys.platform == "win32":
-    import io
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8")
+from scripts._console import configure_utf8_console  # noqa: E402
+
+configure_utf8_console()
 
 # Add project root to path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent

@@ -489,7 +489,7 @@ class CoreReranker:
     def _circuit_is_open(self) -> bool:
         if not self.config.circuit_breaker_enabled:
             return False
-        now = time.monotonic()
+        now = time.perf_counter()
         if self._circuit_open_until and now >= self._circuit_open_until:
             self._circuit_open_until = 0.0
             self._failure_count = 0
@@ -505,7 +505,7 @@ class CoreReranker:
             return
         self._failure_count += 1
         if self._failure_count >= self.config.failure_threshold:
-            self._circuit_open_until = time.monotonic() + self.config.reset_after_seconds
+            self._circuit_open_until = time.perf_counter() + self.config.reset_after_seconds
 
     def _fallback_result(
         self,
@@ -694,7 +694,7 @@ class CoreReranker:
             )
         
         # Attempt reranking
-        _t0 = time.monotonic()
+        _t0 = time.perf_counter()
         try:
             logger.debug(
                 "Reranking %s/%s candidates with %s",
@@ -725,7 +725,7 @@ class CoreReranker:
                         time.sleep(self.config.backoff_seconds)
             if last_error is not None:
                 raise last_error
-            _elapsed = (time.monotonic() - _t0) * 1000.0
+            _elapsed = (time.perf_counter() - _t0) * 1000.0
 
             reranked_candidates = self._validate_rerank_output(
                 reranked_candidates,
@@ -791,7 +791,7 @@ class CoreReranker:
             )
             
         except Exception as e:
-            elapsed_ms = (time.monotonic() - _t0) * 1000.0
+            elapsed_ms = (time.perf_counter() - _t0) * 1000.0
             if isinstance(e, RerankTimeoutError):
                 reason = "timeout"
                 error_code = "RERANK_TIMEOUT"

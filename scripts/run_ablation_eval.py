@@ -25,11 +25,9 @@ from typing import Any, Iterable, Sequence
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-if sys.platform == "win32":
-    import io
+from scripts._console import configure_utf8_console  # noqa: E402
 
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+configure_utf8_console()
 
 
 from src.core.query_engine.dense_retriever import create_dense_retriever  # noqa: E402
@@ -266,13 +264,13 @@ def _run_retrieval(
         components["_last_candidate_count"] = len(candidates)
         if not candidates:
             return []
-        rerank_t0 = time.monotonic()
+        rerank_t0 = time.perf_counter()
         rerank_result = components["reranker"].rerank(
             query=query,
             results=candidates,
             top_k=top_k,
         )
-        components["_last_rerank_latency_ms"] = (time.monotonic() - rerank_t0) * 1000.0
+        components["_last_rerank_latency_ms"] = (time.perf_counter() - rerank_t0) * 1000.0
         return rerank_result.results
 
     raise ValueError(f"Unsupported ablation mode: {mode}")
@@ -415,11 +413,11 @@ def _evaluate_mode(
     options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     options = options or {}
-    mode_t0 = time.monotonic()
+    mode_t0 = time.perf_counter()
     query_results: list[dict[str, Any]] = []
 
     for index, test_case in enumerate(test_cases, start=1):
-        query_t0 = time.monotonic()
+        query_t0 = time.perf_counter()
         relevance_type, relevant_labels = _relevance_labels(test_case)
         skipped = not relevant_labels
         error: str | None = None
@@ -452,7 +450,7 @@ def _evaluate_mode(
             else evaluate_ranking_at_k(retrieved_labels, relevant_labels, top_k)
         )
 
-        latency_ms = (time.monotonic() - query_t0) * 1000.0
+        latency_ms = (time.perf_counter() - query_t0) * 1000.0
         candidate_count = int(components.get("_last_candidate_count", len(retrieved_results)))
         rerank_latency_ms = float(components.get("_last_rerank_latency_ms", 0.0))
         query_results.append(
@@ -484,7 +482,7 @@ def _evaluate_mode(
         "evaluated_query_count": evaluated_count,
         "skipped_query_count": skipped_count,
         "aggregate_metrics": _aggregate_query_metrics(query_results),
-        "elapsed_ms": round((time.monotonic() - mode_t0) * 1000.0, 1),
+        "elapsed_ms": round((time.perf_counter() - mode_t0) * 1000.0, 1),
         "query_results": query_results,
     }
 
@@ -594,7 +592,7 @@ def run_ablation_eval(args: argparse.Namespace) -> tuple[dict[str, Any], Path, P
         "results": {},
     }
 
-    total_t0 = time.monotonic()
+    total_t0 = time.perf_counter()
     for mode in modes:
         report["results"][mode] = _evaluate_mode(
             mode=mode,
@@ -604,7 +602,7 @@ def run_ablation_eval(args: argparse.Namespace) -> tuple[dict[str, Any], Path, P
             components=components,
             options=options,
         )
-    report["total_elapsed_ms"] = round((time.monotonic() - total_t0) * 1000.0, 1)
+    report["total_elapsed_ms"] = round((time.perf_counter() - total_t0) * 1000.0, 1)
 
     json_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2),

@@ -33,7 +33,7 @@ class InMemoryRateLimiterBackend(RateLimiterBackend):
         self._lock = Lock()
 
     async def allow(self, key: str, limit: int, window_seconds: int) -> bool:
-        now = time.monotonic()
+        now = time.perf_counter()
         with self._lock:
             events = self._events.setdefault(key, deque())
             cutoff = now - max(1, int(window_seconds))
@@ -45,7 +45,7 @@ class InMemoryRateLimiterBackend(RateLimiterBackend):
             return True
 
     def retry_after(self, key: str, window_seconds: int) -> int:
-        now = time.monotonic()
+        now = time.perf_counter()
         with self._lock:
             events = self._events.get(key)
             if not events:

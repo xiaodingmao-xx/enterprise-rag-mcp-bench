@@ -42,7 +42,7 @@ class RuleBasedQueryRewriter:
         self.max_generated_queries = max(1, int(max_generated_queries))
 
     def rewrite(self, query: str, context: QueryRewriteContext | None = None) -> QueryRewriteResult:
-        started = time.monotonic()
+        started = time.perf_counter()
         expanded = query
         for key, value in self.abbreviations.items():
             expanded = expanded.replace(key, f"{key} {value}")
@@ -53,7 +53,7 @@ class RuleBasedQueryRewriter:
         if expanded != query:
             variants.append(expanded)
         variants = list(dict.fromkeys(variants))[: self.max_generated_queries]
-        return QueryRewriteResult(query, expanded, variants, "rule_based", latency_ms=(time.monotonic() - started) * 1000.0)
+        return QueryRewriteResult(query, expanded, variants, "rule_based", latency_ms=(time.perf_counter() - started) * 1000.0)
 
 
 class LLMQueryRewriter:
@@ -75,7 +75,7 @@ class LLMQueryRewriter:
             result.error_message = "LLM rewrite function is not configured"
             return result
         prompt = query[: max(1, self.token_budget) * 4]
-        started = time.monotonic()
+        started = time.perf_counter()
         executor = ThreadPoolExecutor(max_workers=1)
         try:
             future = executor.submit(self.rewrite_fn, prompt)
@@ -90,7 +90,7 @@ class LLMQueryRewriter:
                 rewritten,
                 list(dict.fromkeys([query, rewritten])),
                 "llm",
-                latency_ms=(time.monotonic() - started) * 1000.0,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
             )
             if self.cache_enabled:
                 self.cache[key] = result
@@ -99,13 +99,13 @@ class LLMQueryRewriter:
             result = self.fallback.rewrite(query, context)
             result.fallback_used = True
             result.error_message = "timeout"
-            result.latency_ms = (time.monotonic() - started) * 1000.0
+            result.latency_ms = (time.perf_counter() - started) * 1000.0
             return result
         except Exception as exc:
             result = self.fallback.rewrite(query, context)
             result.fallback_used = True
             result.error_message = type(exc).__name__
-            result.latency_ms = (time.monotonic() - started) * 1000.0
+            result.latency_ms = (time.perf_counter() - started) * 1000.0
             return result
         finally:
             executor.shutdown(wait=False, cancel_futures=True)

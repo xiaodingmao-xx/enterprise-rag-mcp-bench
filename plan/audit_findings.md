@@ -11,6 +11,7 @@
 | 批次 | 内容 | 状态 |
 |---|---|---|
 | 第一批 | P0-1 中文稀疏检索、P0-2 RRF 阈值、P1-15 中文分块 | ✅ 已修复，21 条回归测试覆盖 |
+| 插批 | P2-10 测试收集被截断、P2-11 计时精度、新发现 P0-6 | ✅ 已修复，9 条回归测试覆盖 |
 | 第二批 | 数据正确性（P0-3、P0-4、P1-1、P1-16 ~ P1-18） | 待办 |
 | 第三批 | 安全边界（P0-5、P1-2 ~ P1-4） | 待办 |
 | 第四批 | CI 与真实 golden set（P1-12 ~ P1-14），其后结构性重构 | 待办 |
@@ -266,8 +267,8 @@ Gateway 把 `list_collections` / `get_document_summary` 路由到 core service�
 | P2-7 | `response.confidence.enabled=false` 是死开关——if/else 两个分支逐字节相同 | [query_knowledge_hub.py:994](src/mcp_server/tools/query_knowledge_hub.py:994) | else 分支返回中性哨兵，补断言不调用 scorer 的测试 |
 | P2-8 | contextual retrieval 的 `llm` provider 硬编码 `llm=None` 恒回退；且若接入真实 LLM 会用上下文**替换**而非拼接 chunk 正文 | [contextual_chunker.py:36](src/ingestion/chunking/contextual_chunker.py:36) | 成功路径改为 `f"{context}\n\n{chunk_text}"`；构造时拒绝或告警 `provider: llm` |
 | P2-9 | 版本指纹跳过被报告为普通成功，消费方只检查 `integrity.skipped` | [pipeline.py:698](src/ingestion/pipeline.py:698) | 加 `PipelineResult.was_skipped` 同时检查两处，区分跳过原因 |
-| P2-10 | **`pytest tests/unit` 整体无法运行**：963 项收集完成后进程崩于 pytest capture（`ValueError: I/O operation on closed file`），报 "no tests ran"。分两批按文件名跑则正常。说明这 963 个单元测试从未被整体执行过，也会直接卡住 P1-13 的 CI 建设 | `tests/unit/`（具体元凶未定位） | 二分定位关闭 stdout 的模块（疑似 MCP stdio 相关的 import 期副作用），修复后在 CI 中以目录方式运行 |
-| P2-11 | `test_total_elapsed_positive` 为 flaky 测试：`time.sleep(0.005)` 后断言 `elapsed_ms() > 0`，在 Windows 计时器精度下 6 次运行仅 1 次通过 | [tests/unit/test_trace_context.py:129](tests/unit/test_trace_context.py:129) | 改为 `>= 0`，或把 sleep 提高到 20ms 以上再断言 |
+| P2-10 | ✅ 已修复 — **`pytest tests/unit` 整体无法运行**，且 516 个测试从未被收集。详见下方"插批实施记录" | `scripts/*.py` 导入期副作用 | 改用原地 `reconfigure()`，见 `scripts/_console.py` |
+| P2-11 | ✅ 已修复 — 计时精度：`TraceContext` 用 `time.monotonic()`，Windows 下分辨率 15.625ms，导致所有 `latency_ms` 被量化 | 全仓 87 处 | 统一改为 `time.perf_counter()`（分辨率 0.0001ms） |
 
 ---
 
@@ -313,6 +314,49 @@ Gateway 把 `list_collections` / `get_document_summary` 路由到 core service�
 - 新增 21 条测试全部通过
 - 改动前后逐条比对失败清单：`tests/unit` 两批 + `tests/api` + `tests/parser`，**失败集合完全一致**，唯一差异 `test_total_elapsed_positive` 经 6 次重跑确认为预存 flaky（见 P2-11）
 - `ruff` 在所涉文件上的报错数由 219 降至 211（含新增测试文件），未引入新增 lint 债
+
+---
+
+## 插批实施记录：测试收集截断与计时精度
+
+原计划是修两条 P2，实际挖出一条 **P0 级**问题。
+
+### P0-6 CLI 脚本在导入期替换 `sys.stdout`，导致 516 个测试从未被收集
+
+**现象链条**：`pytest tests/unit` 报 "collected 963 items / no tests ran"，并在退出时抛 `ValueError: I/O operation on closed file`。按文件名分两批跑却正常，因此长期被当作环境问题。
+
+**定位过程**：收集数在不同切片下都停在同一个文件之后 → 二分到最小复现「`test_mcp_resource_resolver.py` + `test_p1_ablation_metrics.py`」，两文件顺序对调即正常 → 后者导入 `scripts.run_ablation_eval`。
+
+**根因**：5 个 CLI 脚本在**模块级**执行
+
+```python
+if sys.platform == "win32":
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+```
+
+pytest 下 `sys.stdout` 是捕获对象。新建 wrapper 替换它后，旧 wrapper 成为垃圾；`TextIOWrapper` 被 GC 回收时**会关闭其底层 buffer**——即 pytest 的捕获临时文件。收集随即静默中止。这也解释了"前置文件越多越容易触发"：加载的模块越多，越可能在此处发生一次 GC。
+
+**影响**：`tests/unit` 收集 963 → **1438**，全量 `tests/` 1163 → **1679**。即 **516 个测试（约 31%）从未运行过**。README 宣称的"1200+ 测试用例"实际只跑了约七成。
+
+**修复**：新增 `scripts/_console.py`，改用原地 `sys.stdout.reconfigure(encoding=...)`——不产生孤儿对象、不关闭任何流；5 个脚本统一改为调用它。
+
+### P0-6 修复后暴露的次生问题：假 mcp 模块永久遮蔽真 SDK
+
+收集恢复后立刻出现 `ImportError: cannot import name 'Server' from 'mcp.server.lowlevel'`。原因是 `tests/unit/test_acl_mcp_access.py` 的守卫写成 `if "mcp" not in sys.modules:`——该模块通常在任何人导入 mcp 之前就被加载，于是即便真 SDK 已安装也会装上残缺 stub，之后所有导入者都拿到 stub。同目录另两个文件早已用了正确写法 `importlib.util.find_spec("mcp") is None`，此处统一。
+
+### P2-11 计时精度：flaky 测试只是症状
+
+`test_total_elapsed_positive` 6 次运行仅 1 次通过。根因不在测试而在产品：`TraceContext` 及全仓计时使用 `time.monotonic()`，**Windows 下分辨率实测 15.625ms**，而 `time.perf_counter()` 为 0.0001ms。这意味着 `hybrid_search` 的各阶段耗时、消融评估的 `latency_p50/p95/p99_ms`、`rerank_latency_ms` 全部被量化到 15.6ms 的格子里——对一个以可观测性和延迟指标为卖点的项目，这是实质性的测量缺陷。全仓 87 处统一替换为 `perf_counter()`（两者同为单调时钟，语义一致）。修复后该测试 6/6 稳定通过。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| `tests/unit` 目录整体运行 | 修复前 0 个执行 → 修复后 1425 通过 / 32 失败 / 1 跳过 |
+| 全量离线套件（不含 integration/e2e） | 1472 通过 / 32 失败 / 1 跳过 |
+| 32 个失败是否预存 | 是。隔离运行这两个文件，干净树与改动后同为 32 failed / 24 passed |
+| 新增回归测试 | 9 条，并**反向验证**：把两个 bug 分别改回旧写法，对应测试确实失败 |
+| 此前 flaky 的计时测试 | 6/6 通过（修复前 1/6） |
 
 ---
 
