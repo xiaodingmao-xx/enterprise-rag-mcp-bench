@@ -82,6 +82,7 @@ markers = [
     "e2e: End-to-end tests (full system tests)",
     "llm: marks tests that require real LLM API calls (deselect with '-m \"not llm\"')",
     "slow: Slow tests that should be run less frequently",
+    "image: Tests covering image/multimodal handling",
 ]
 # Bare `pytest` stays offline and free: live-API tests are marked `llm` and
 # deselected here. Run them explicitly with `pytest -m llm` (overrides this).
