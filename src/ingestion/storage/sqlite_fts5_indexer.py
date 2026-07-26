@@ -13,7 +13,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +24,11 @@ class SQLiteFTS5Indexer:
     supports_collection_query = True
     requires_chunk_text = True
 
+    #: Bumped whenever the indexed representation changes. Version 2 stores
+    #: word-segmented text in the FTS table (see ``_index_text``); databases
+    #: written by an earlier version are rebuilt automatically on open.
+    INDEX_SCHEMA_VERSION = 2
+
     def __init__(
         self,
         db_path: str,
@@ -31,15 +36,54 @@ class SQLiteFTS5Indexer:
         match_mode: str = "or",
         busy_timeout_ms: int = 10000,
         max_retries: int = 3,
+        text_tokenizer: Optional[Callable[[str], str]] = None,
     ) -> None:
+        """Create the indexer.
+
+        Args:
+            db_path: SQLite database path.
+            tokenizer: Low-level FTS5 tokenizer (``unicode61`` or ``trigram``).
+            match_mode: ``or`` / ``and`` combination of query terms.
+            busy_timeout_ms: SQLite busy timeout.
+            max_retries: Write retries on lock contention.
+            text_tokenizer: Segments text into whitespace-joined tokens before
+                indexing. Required for languages without whitespace word
+                boundaries (Chinese, Japanese): ``unicode61`` treats an entire
+                CJK run as a single token, so a segmented query term can never
+                match unsegmented indexed text. The query side must segment with
+                the identical tokenizer — build both through
+                ``src.core.query_engine.tokenizer.build_domain_tokenizer``.
+                When omitted, text is indexed verbatim (previous behaviour).
+        """
         self.db_path = Path(db_path)
         self.tokenizer = self._normalise_tokenizer(tokenizer)
         self.match_mode = self._normalise_match_mode(match_mode)
         self.busy_timeout_ms = int(busy_timeout_ms)
         self.max_retries = int(max_retries)
+        # trigram indexes character n-grams and handles CJK without word
+        # segmentation, so pre-segmenting would only corrupt its n-grams.
+        self.text_tokenizer = text_tokenizer if self.tokenizer == "unicode61" else None
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialise_schema()
+
+    def _index_text(self, text: str) -> str:
+        """Return the representation stored in the FTS table.
+
+        The raw text is always preserved in ``sparse_chunks.text``; search()
+        hydrates from that table, so segmentation never affects what callers
+        read back.
+        """
+        if self.text_tokenizer is None:
+            return text
+        try:
+            segmented = self.text_tokenizer(text)
+        except Exception:  # pragma: no cover - tokenizer must never break ingest
+            logger.warning("Text tokenizer failed; indexing raw text", exc_info=True)
+            return text
+        # An all-stopword or punctuation-only chunk segments to nothing; keep the
+        # raw text so the row stays searchable rather than silently unmatchable.
+        return segmented or text
 
     def add_documents(
         self,
@@ -112,7 +156,7 @@ class SQLiteFTS5Indexer:
                 """,
                 [
                     (
-                        row["text"],
+                        row["index_text"],
                         row["chunk_id"],
                         row["collection"],
                         row["doc_id"],
@@ -249,6 +293,20 @@ class SQLiteFTS5Indexer:
         try:
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS sparse_index_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+            stale = self._stored_index_version(conn) != self.INDEX_SCHEMA_VERSION
+            if stale:
+                # The FTS table carries its tokenizer in the CREATE statement, so
+                # a representation change needs the table itself rebuilt, not just
+                # its rows. sparse_chunks keeps the raw text for repopulation.
+                conn.execute("DROP TABLE IF EXISTS sparse_chunks_fts")
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS sparse_chunks (
                     collection TEXT NOT NULL,
                     chunk_id TEXT NOT NULL,
@@ -287,8 +345,65 @@ class SQLiteFTS5Indexer:
                 """
             )
             conn.commit()
+            if stale:
+                self._rebuild_fts_from_source(conn)
         finally:
             conn.close()
+
+    @staticmethod
+    def _stored_index_version(conn: sqlite3.Connection) -> int:
+        row = conn.execute(
+            "SELECT value FROM sparse_index_meta WHERE key = 'index_schema_version'"
+        ).fetchone()
+        if row is None:
+            return 0
+        try:
+            return int(row["value"])
+        except (TypeError, ValueError):
+            return 0
+
+    def _rebuild_fts_from_source(self, conn: sqlite3.Connection) -> None:
+        """Repopulate a freshly created FTS table from the raw text table.
+
+        ``sparse_chunks`` always holds the raw text, so an index written by an
+        older version is upgraded in place without re-running ingestion.
+        """
+        indexed = conn.execute("SELECT COUNT(*) AS count FROM sparse_chunks").fetchone()
+        if int(indexed["count"]) > 0:
+            logger.info(
+                "Rebuilding FTS5 index (schema -> v%s) for %s chunks in %s",
+                self.INDEX_SCHEMA_VERSION,
+                indexed["count"],
+                self.db_path,
+            )
+            rows = conn.execute(
+                "SELECT collection, chunk_id, doc_id, source_path, text FROM sparse_chunks"
+            ).fetchall()
+            conn.executemany(
+                """
+                INSERT INTO sparse_chunks_fts (
+                    text, chunk_id, collection, doc_id, source_path
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        self._index_text(str(item["text"] or "")),
+                        item["chunk_id"],
+                        item["collection"],
+                        item["doc_id"],
+                        item["source_path"],
+                    )
+                    for item in rows
+                ],
+            )
+        conn.execute(
+            """
+            INSERT INTO sparse_index_meta (key, value) VALUES ('index_schema_version', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (str(self.INDEX_SCHEMA_VERSION),),
+        )
+        conn.commit()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -423,6 +538,7 @@ class SQLiteFTS5Indexer:
                     "doc_id": doc_id,
                     "source_path": source_path,
                     "text": text,
+                    "index_text": self._index_text(text),
                     "doc_length": doc_length,
                     "metadata_json": json.dumps(
                         metadata,
@@ -503,4 +619,12 @@ class SQLiteFTS5Indexer:
         return normalized
 
     def _tokenizer_sql(self) -> str:
+        if self.tokenizer == "unicode61" and self.text_tokenizer is not None:
+            # Segmented input is a whitespace-joined token stream in which domain
+            # terms like ``gpt-4`` are already atomic; these tokenchars stop
+            # unicode61 from splitting them apart again. Only safe here: on raw
+            # text the same setting would glue sentence-final punctuation onto
+            # the preceding word. '.' stays out either way -- the segmenter emits
+            # dotted terms such as ``Qwen3.7`` intact but never a trailing stop.
+            return "'unicode61 tokenchars ''-_'''"
         return f"'{self.tokenizer}'"

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import jieba
 
@@ -64,6 +64,14 @@ class DomainTokenizer:
                         tokens.extend(token[index : index + size] for index in range(len(token) - size + 1))
         return tokens
 
+    def tokenize_to_text(self, text: str) -> str:
+        """Return whitespace-joined tokens for storage in a sparse index.
+
+        Index and query sides must share one tokenizer instance/config, otherwise
+        the stored tokens and the query tokens will not align.
+        """
+        return " ".join(self.tokenize(text))
+
     def _tokenize_plain(self, value: str) -> list[str]:
         tokens: list[str] = []
         for item in jieba.lcut(value):
@@ -72,3 +80,35 @@ class DomainTokenizer:
                 continue
             tokens.append(item)
         return tokens
+
+
+def _tokenizer_section(settings: Any) -> dict[str, Any]:
+    """Extract the ``retrieval.tokenizer`` section as a plain dict."""
+    section = getattr(getattr(settings, "retrieval", None), "tokenizer", None)
+    if section is None:
+        return {}
+    if isinstance(section, dict):
+        return dict(section)
+    return {
+        name: getattr(section, name)
+        for name in TokenizerConfig.__dataclass_fields__
+        if hasattr(section, name)
+    }
+
+
+def build_domain_tokenizer(settings: Any) -> DomainTokenizer:
+    """Build a DomainTokenizer from ``settings.retrieval.tokenizer``.
+
+    Both the sparse index writer and the sparse query path must build their
+    tokenizer through this helper so that stored tokens and query tokens are
+    produced by identical rules (user dictionary, stopwords, char n-grams).
+    """
+    section = _tokenizer_section(settings)
+    config = TokenizerConfig(
+        **{
+            key: value
+            for key, value in section.items()
+            if key in TokenizerConfig.__dataclass_fields__ and value is not None
+        }
+    )
+    return DomainTokenizer(config)

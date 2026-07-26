@@ -65,6 +65,24 @@ class RetrievedContext:
         return f"[{self.source}]"
 
 
+def relevance_score(result: RetrievalResult) -> float:
+    """Return the score to compare against absolute relevance thresholds.
+
+    After RRF fusion ``result.score`` is a rank-derived value whose maximum is
+    num_lists/(k+1) -- about 0.033 for two lists at k=60 -- so comparing it with
+    a threshold expressed on the retriever's native scale (cosine similarity in
+    [0,1]) would reject every fused result. RRFFusion preserves the best
+    pre-fusion score in ``metadata['original_score']``; prefer it when present.
+    """
+    metadata = result.metadata or {}
+    if "original_score" in metadata:
+        try:
+            return float(metadata["original_score"])
+        except (TypeError, ValueError):
+            pass
+    return float(result.score or 0.0)
+
+
 def assess_retrieval_status(
     results: list[RetrievalResult],
     *,
@@ -77,7 +95,7 @@ def assess_retrieval_status(
     if len(results) < max(1, min_contexts):
         return RetrievalStatus.INSUFFICIENT
 
-    top_score = max(float(result.score or 0.0) for result in results)
+    top_score = max(relevance_score(result) for result in results)
     if top_score < min_score:
         return RetrievalStatus.INSUFFICIENT
     return RetrievalStatus.SUFFICIENT
