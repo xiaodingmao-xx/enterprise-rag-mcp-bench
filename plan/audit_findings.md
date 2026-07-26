@@ -168,7 +168,7 @@ if not path.is_file():
 `get_job` 在租户校验**之前**用调用方的 tenant 覆盖了记录的 tenant：`record = {**raw, "tenant_id": str(context.tenant_id or "local")}`，导致下一行的 `if str(record.get("tenant_id")) != str(context.tenant_id)` 永远不可能触发。任何持有 job_id 的租户可读到他人任务的源文件路径、原始文件名、目标集合和错误详情。
 **修改**：`IngestionJobStore` 增加 `tenant_id` 列并从 `get_job` 返回；服务层改为 `record = dict(raw)` 不注入 tenant；不匹配时返回 `INGESTION_JOB_NOT_FOUND`（而非 `TENANT_MISMATCH`，避免存在性预言机）。与 P0-3 同批修改，共用一次 schema 变更。
 
-**P1-2 Dashboard 无任何认证与 ACL**｜[src/observability/dashboard/app.py](src/observability/dashboard/app.py)
+**P1-2 Dashboard 无任何认证与 ACL** ✅ 门禁已修复（数据层 ACL 待办）｜[src/observability/dashboard/app.py](src/observability/dashboard/app.py)
 `app.py` 中零认证引用（grep 无 login/auth/RequestContext/st.stop）。`DataService` 不 import `src.security`，`get_chunks` 只按 `{"doc_hash": ...}` 查询 Chroma，没有 `tenant_id` 谓词。能访问端口的人即是全租户超管，可浏览任意集合、读 chunk 预览、并执行 `reset_all` 销毁全部数据。
 **修改**：(1) `main()` 开头加环境变量共享密钥校验，不通过则 `st.stop()`；(2) `DataService.__init__` 要求传入 `RequestContext`，查询时用 `ACLFilter.native_filters(context)` 构造 where 条件。至少要做 (1)。
 
