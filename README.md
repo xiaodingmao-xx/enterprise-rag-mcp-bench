@@ -256,7 +256,12 @@ Agent 会自动引导你完成全部配置流程。
 
 ### 3. 手动配置环境变量（可选）
 
-如果你不使用 Setup Skill，也可以直接基于 `.env.example` 和 `config/settings.example.yaml` 配置项目。配置文件支持 `${ENV_NAME:-default}` 形式的环境变量替换，例如：
+如果你不使用 Setup Skill，手动配置分两步：
+
+1. 复制 `config/settings.example.yaml` 为 `config/settings.yaml`（该文件不入库，属于本机配置；缺失时系统会回退到 example 模板并打印警告）。
+2. 复制 `.env.example` 为 `.env` 并填入真实 API Key。`.env` 会在配置加载时自动读取（已设置的系统环境变量优先于 `.env`）。
+
+配置文件支持 `${ENV_NAME:-default}` 形式的环境变量替换，例如：
 
 ```yaml
 llm:
