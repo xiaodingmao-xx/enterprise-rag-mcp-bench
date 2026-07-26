@@ -83,7 +83,9 @@ markers = [
     "llm: marks tests that require real LLM API calls (deselect with '-m \"not llm\"')",
     "slow: Slow tests that should be run less frequently",
 ]
-addopts = "-v --tb=short"
+# Bare `pytest` stays offline and free: live-API tests are marked `llm` and
+# deselected here. Run them explicitly with `pytest -m llm` (overrides this).
+addopts = "-v --tb=short -m \"not llm\""
 
 [tool.ruff]
 line-length = 100

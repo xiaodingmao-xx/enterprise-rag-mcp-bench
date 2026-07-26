@@ -1,4 +1,6 @@
 import pytest
+
+pytestmark = pytest.mark.llm  # real API calls / real pipeline; excluded by default via -m "not llm"
 from pathlib import Path
 from src.core.settings import load_settings
 from src.core.types import Chunk

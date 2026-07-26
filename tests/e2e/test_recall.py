@@ -23,6 +23,8 @@ from typing import Any, Dict, List
 
 import pytest
 
+pytestmark = pytest.mark.llm  # real API calls / real pipeline; excluded by default via -m "not llm"
+
 logger = logging.getLogger(__name__)
 
 # ── Configuration ─────────────────────────────────────────────────────

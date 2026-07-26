@@ -7,7 +7,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from scripts.ingest import discover_files
+
+pytestmark = pytest.mark.llm  # real API calls / real pipeline; excluded by default via -m "not llm"
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
