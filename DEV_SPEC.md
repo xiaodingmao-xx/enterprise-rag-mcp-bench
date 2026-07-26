@@ -1,17 +1,24 @@
-<!-- Dev specification skeleton for the project. Fill sections with details later. -->
 # Developer Specification (DEV_SPEC)
 
-> 版本：0.1 — 文档结构草案
+> 版本：1.0 —— 与当前 `main` 分支实现同步，覆盖 P0 主链路与 P1 生产化增量模块
 
 ## 目录
 
-- 项目概述
-- 核心特点
-- 技术选型
-- 测试方案
-- 系统架构与模块设计
-- 项目排期
-- 可扩展性与未来展望
+- [1. 项目概述](#1-项目概述)
+- [2. 核心特点](#2-核心特点)
+- [3. 技术选型](#3-技术选型)
+  - 3.0 P1：Rerank、引用验证与拒答模块
+  - 3.1 RAG 核心流水线设计
+  - 3.2 MCP 服务设计
+  - 3.3 可插拔架构设计
+  - 3.4 可观测性与可视化管理平台设计
+  - 3.5 多模态图片处理设计
+  - 3.6 多租户、身份与文档 ACL 安全边界（含 3.6.1–3.6.4 P1 生产化模块）
+  - 3.7 文档版本、任务重试与可靠摄取
+- [4. 测试方案](#4-测试方案)
+- [5. 系统架构与模块设计](#5-系统架构与模块设计)
+- [6. 项目排期](#6-项目排期)——阶段 A–I 任务拆解与进度跟踪
+- [7. 可扩展性与未来展望](#7-可扩展性与未来展望)
 
 ---
 
@@ -105,13 +112,13 @@
 
 这种设计确保开发者可以**零代码修改**即可进行 A/B 测试、成本优化或隐私迁移，使系统具备极强的生命力与环境适应性。
 
-### MCP 生态集成 (Copilot / ReSearch)
+### MCP 生态集成 (Copilot / Claude)
 本项目的核心设计完全遵循 Model Context Protocol (MCP) 标准，这使得它不仅是一个独立的问答服务，更是一个即插即用的知识上下文提供者。
 
 - **工作原理**：
     - 我们的 Server 作为一个 **MCP Server** 运行，暴露一组标准的 `tools` 和 `resources` 接口。
-    - **MCP Clients**（如 GitHub Copilot, ReSearch Agent, Claude Desktop 等）可以直接连接到这个 Server。
-    - **无缝接入**：当你在 GitHub Copilot 中提问时，Copilot 作为一个 MCP Host，能够自动发现并调用我们的 Server 提供的工具（如 `search_documentation`），获取我们内置的私有文档知识，然后结合这些上下文来回答你的问题。
+    - **MCP Clients**（如 GitHub Copilot, Cursor, Claude Desktop 等）可以直接连接到这个 Server。
+    - **无缝接入**：当你在 GitHub Copilot 中提问时，Copilot 作为一个 MCP Host，能够自动发现并调用我们的 Server 提供的工具（如 `query_knowledge_hub`），获取我们内置的私有文档知识，然后结合这些上下文来回答你的问题。
 - **优势**：
     - **零前端开发**：无需为知识库开发专门的 Chat UI，直接复用开发者已有的编辑器（VS Code）和 AI 助手。
     - **上下文互通**：Copilot 可以同时看到你的代码文件和我们的知识库内容，进行更深度的推理。
@@ -211,7 +218,7 @@ P1 测试使用 fake answer generator、fake reranker、fake contexts，可直�
 设计要点：
 - **明确分层职责**：
   - Loader：负责把原始文件解析为统一的 `Document` 对象（`text` + `metadata`；类型定义集中在 `src/core/types.py`）。**在当前阶段，仅实现 PDF 格式的 Loader。**
-		- 统一输出格式采用规范化 Markdown作为 `Document.text`：这样可以更好的配合后面的Splitte（Langchain RecursiveCharacterTextSplitte））方法产出高质量切块。
+		- 统一输出格式采用规范化 Markdown作为 `Document.text`：这样可以更好地配合后面的 Splitter（LangChain RecursiveCharacterTextSplitter）产出高质量切块。
 		- Loader 同时抽取/补齐基础 metadata（如 `source_path`, `doc_type=pdf`, `page`, `title/heading_outline`, `images` 引用列表等），为定位、回溯与后续 Transform 提供依据。
 	- Splitter：基于 Markdown 结构（标题/段落/代码块等）与参数配置把 `Document` 切为若干 Chunk，保留原始位置与上下文引用。
 	- Transform：可插入的处理步骤（ImageCaptioning、OCR、code-block normalization、html-to-text cleanup 等），Transform 可以选择把额外信息追加到 chunk.text 或放入 chunk.metadata（推荐默认追加到 text 以保证检索覆盖）。
@@ -1123,7 +1130,7 @@ Hybrid Search 命中 Chunk（正文含 "[图片描述: 系统采用三层架构.
   - 当 Vision LLM 不可用时，系统回退到"仅保留图片占位符"模式，图片不参与检索但不阻塞 Ingestion 流程。
   - 在 Chunk 中标记 `has_unprocessed_images: true`，后续可增量补充描述。
 
-## 3.6 多租户、身份与文档 ACL 安全边界
+### 3.6 多租户、身份与文档 ACL 安全边界
 
 企业文档场景下，检索授权必须在召回链路中完成，不能只依赖提示词约束生成模型。当前实现的统一安全模型位于 `src/security/`：
 
@@ -1134,7 +1141,7 @@ Hybrid Search 命中 Chunk（正文含 "[图片描述: 系统采用三层架构.
 
 摄取阶段将文档 ACL 写入 Document metadata，并在 split/transform 后再次覆盖到每个 Chunk metadata，保证文档与 chunk 的 ACL 一致。查询、集合列表、文档摘要以及 MCP document/chunk resource resolver 都必须接收可信 `RequestContext`。
 
-### 检索后端过滤边界
+#### 检索后端过滤边界
 
 | 后端/阶段 | 过滤方式 | 说明 |
 |---|---|---|
@@ -1146,13 +1153,13 @@ Hybrid Search 命中 Chunk（正文含 "[图片描述: 系统采用三层架构.
 
 查询会对召回数量进行有限 over-fetch（当前为请求候选数的 3 倍），降低 post-filter 造成的召回损失。若后端在 ACL 过滤前已经达到返回上限，仍可能存在候选被权限过滤后的潜在召回损失；该情况会在 trace 的 `acl_filter.potential_recall_loss` 中记录。只要所有新摄取文档带有正确的 tenant/ACL metadata，当前系统是真正按 tenant 隔离的；缺失 ACL metadata 的历史数据仅在 local-dev 兼容放行，production 默认拒绝。
 
-### 安全 Trace 与审计日志
+#### 安全 Trace 与审计日志
 
 `logs/traces.jsonl` 只保存安全 debug trace，默认不保存完整文档、chunk、prompt 或 API Key；`logs/operational.jsonl` 保存低基数运行字段；`logs/audit.jsonl` 独立保存租户、用户 hash、工具、资源、document_id、权限拒绝和成功状态。`src/observability/redaction.py` 负责 PII/secret/path 脱敏，`TraceService.delete_trace()` 提供单条 debug trace 删除接口，retention 配置负责轮转和过期清理。Dashboard 只展示 `trace_id/stage/duration/status/error_code/document_id/chunk_id/redacted_preview`。
 
-## 3.6.1 P1 生产 API、MCP HTTP Gateway 与限流模块
+### 3.6.1 P1 生产 API、MCP HTTP Gateway 与限流模块
 
-### 现状检查与增量策略
+#### 现状检查与增量策略
 
 P1 开始前对现有实现做了逐项检查：
 
@@ -1163,7 +1170,7 @@ P1 开始前对现有实现做了逐项检查：
 | document version store、ingestion task queue | `already_implemented` | API service 通过 facade/adapter 复用；版本接口在未配置 store 时明确返回 `NOT_IMPLEMENTED` |
 | REST API、FastAPI 入口、health、HTTP Gateway、限流、body limit、统一 API error | `missing` | 新增 `src/api/` 与 HTTP MCP adapter |
 
-### 分层结构
+#### 分层结构
 
 P1 的 HTTP 边界只负责协议解析、Pydantic 参数校验、上下文注入、错误转换和超时包装；业务逻辑位于 core service：
 
@@ -1173,7 +1180,7 @@ P1 的 HTTP 边界只负责协议解析、Pydantic 参数校验、上下文注�
 - `src/api/errors.py`：统一 `APIError` 与安全错误响应。
 - `src/core/query_service.py`、`document_service.py`、`collection_service.py`、`ingestion_service.py`、`permission_service.py`：REST 与 MCP Gateway 的共享 service facade。
 
-### API 契约
+#### API 契约
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -1186,7 +1193,7 @@ P1 的 HTTP 边界只负责协议解析、Pydantic 参数校验、上下文注�
 | POST/GET | `/v1/ingestion/jobs`、`/{job_id}` | 创建、查询本地 task queue job，job 查询校验 tenant |
 | GET/POST | `/v1/documents/{document_id}/versions`、`rollback` | 复用 version store；未配置时返回 501 |
 
-### RequestContext、认证与权限
+#### RequestContext、认证与权限
 
 `RequestContext` 现在包含 `request_id`、`trace_id`、`tenant_id`、`user_id`、`roles`、`auth_source/auth_mode`、`client_host` 和 `user_agent`。请求优先透传 `X-Request-ID`，没有则生成 UUID；`X-Trace-ID` 缺省使用 request ID。原始 Authorization/JWT 不进入日志或错误响应。
 
@@ -1195,13 +1202,13 @@ P1 的 HTTP 边界只负责协议解析、Pydantic 参数校验、上下文注�
 - `production`：启动时拒绝 `api.auth.mode=local-dev`，缺少 token、token 无效或过期分别返回 `AUTH_REQUIRED`、`INVALID_TOKEN`、`TOKEN_EXPIRED`。
 - `PermissionService` 先校验身份，再比较资源 tenant；REST 和 MCP Gateway 都不能通过参数覆盖可信上下文。
 
-### 限流、请求体和超时
+#### 限流、请求体和超时
 
 默认内存 backend 按 `tenant:{tenant_id}` 和 `user:{user_id}` 计数，key 不包含 JWT/API Key；触发时返回 429、`RATE_LIMITED` 和 `Retry-After`。`RateLimiterBackend` 抽象预留了 `RedisRateLimiterBackend`，但项目不强制依赖 Redis。
 
 `max_request_body_bytes` 在 middleware 层先检查 Content-Length，并为 chunked body 做累计字节限制，超限返回 413。`run_with_timeout()` 使用 `asyncio.wait_for` 取消下游任务；TimeoutError 转成 `RETRIEVAL_TIMEOUT`、`RERANK_TIMEOUT`、`LLM_TIMEOUT` 或 `INGESTION_TIMEOUT`，CancelledError 原样传播。
 
-### 统一错误与安全响应
+#### 统一错误与安全响应
 
 所有预期错误返回：
 
@@ -1216,13 +1223,13 @@ P1 的 HTTP 边界只负责协议解析、Pydantic 参数校验、上下文注�
 
 主要映射：认证 401；权限 403；参数 400；资源不存在 404；body 超限 413；限流 429；阶段超时 504；未实现 501；未知异常 500。未知异常只返回 `INTERNAL_ERROR`，不暴露 token、API Key、内部路径和完整堆栈。
 
-### MCP HTTP Gateway
+#### MCP HTTP Gateway
 
 Gateway 提供 `/mcp/tools`、`/mcp/tools/call` 和 `/mcp` JSON-RPC 2.0，同时提供 `/v1/mcp` 别名。tool schema 优先从现有 stdio `ProtocolHandler` 注册表读取，因 REST-only 环境未安装 MCP SDK 时使用等价的只读 schema fallback；实际 stdio server 的入口和行为不变。
 
 Gateway 执行 `query_knowledge_hub`、`list_collections`、`get_document_summary` 时转调相同的 `QueryService`、`CollectionService`、`DocumentService`，并传入同一个 `RequestContext`，因此 tenant mismatch、错误码和 request/trace ID 与 REST API 一致。
 
-### 配置与运行
+#### 配置与运行
 
 新增配置位于 `config/settings.yaml` 的 `api` 块：`api.auth`、`api.rate_limit`、`api.limits`、`api.timeout` 和 `api.mcp_gateway`；生产密钥仅通过环境变量注入。运行方式：
 
@@ -1235,9 +1242,9 @@ python -m pytest -q tests/api
 
 P1 新增测试使用 fake service、monkeypatch/内存 backend，不依赖真实 LLM、Embedding、外部 HTTP、Redis 或 MCP transport。完整 version/rollback 只有在注入现有 version store 后才启用，当前仅保留清晰的 NOT_IMPLEMENTED 接口。
 
-## 3.6.2 P1 OCR、Layout 和表格解析模块
+### 3.6.2 P1 OCR、Layout 和表格解析模块
 
-### 现状检查与增量策略
+#### 现状检查与增量策略
 
 本阶段开始前按“先检查、再增量实现”的方式核对现有代码：
 
@@ -1249,7 +1256,7 @@ P1 新增测试使用 fake service、monkeypatch/内存 backend，不依赖真�
 | OCR、Layout block、统一表格结构、页眉页脚识别 | `missing` | 新增可插拔 parser 层和 `ParsedDocument` 输出 |
 | 测试 PDF/扫描页/表格/图片 fixture | `missing` | 新增离线 fixture generator，测试不调用外部 OCR/LLM API |
 
-### 统一模型与解析工厂
+#### 统一模型与解析工厂
 
 新增 `src/libs/loader/parsed_document.py`，定义 `BBox`、`Page`、`Block`、`Table`、`TableCell`、`Image`、`ExtractionQuality` 和 `ParsedDocument`。`ParsedDocument` 同时保留全文、页级结构、block reading order、坐标、表格单元格、图片引用、标题、页眉页脚和质量报告，并通过 `to_document()` 投影回既有 `Document`。
 
@@ -1259,7 +1266,7 @@ P1 新增测试使用 fake service、monkeypatch/内存 backend，不依赖真�
 - `ParserFactory` 按扩展名返回增强 PDF parser 或兼容文本 parser；重依赖采用函数内 lazy import，导入项目不会强制初始化 OCR/table 引擎。
 - `PdfParser` 负责编排 Layout、Table、OCR fallback、页眉页脚和质量评估；`PdfLoader` 在 `enhanced_pdf.enabled` 时优先使用该路径，失败时回退既有 MarkItDown/PyMuPDF 逻辑。
 
-### OCR、Layout、图片与页眉页脚
+#### OCR、Layout、图片与页眉页脚
 
 `OCRParser` 使用 Tesseract/Pillow 的可选能力，以页面文本密度阈值触发 fallback，记录 block bbox、平均置信度和缺依赖/低置信度 warning；OCR 不可用时保留原页面内容，不阻塞普通 PDF 解析。
 
@@ -1267,13 +1274,13 @@ P1 新增测试使用 fake service、monkeypatch/内存 backend，不依赖真�
 
 `HeaderFooterDetector` 以跨页重复文本和页码模式识别 header/footer；默认将其从正文 paragraphs 排除，但在 `ParsedDocument.headers/footers` 中保留原 block 与坐标，避免页眉污染向量索引。
 
-### 表格与质量评估
+#### 表格与质量评估
 
 `TableParser` 支持 PyMuPDF 原生 table finder、pdfplumber/camelot 可选引擎和无引擎的文本/网格回退，输出表头、行、`TableCell` 坐标、Markdown、plain text、confidence 和 extraction method。跨页同列数表格会标记 `possible_continuation`，跨页合并作为后续增强能力保留。
 
 质量评估复用并扩展 `src/libs/loader/document_quality.py`，统一计算 text density、garbled ratio、OCR confidence、empty page ratio、duplicate block ratio、table extraction success 和 warnings，并给出 accepted/warning/needs_manual_review/rejected。扫描 PDF 在 OCR 关闭或不可用时不会伪装成高质量文本。
 
-### 集成、配置、依赖与验收
+#### 集成、配置、依赖与验收
 
 `config/settings.yaml` 和 `config/settings.example.yaml` 新增 `ingestion.parsing.enhanced_pdf`，覆盖 OCR、Layout、tables、headers_footers、quality、`preserve_existing_loader` 和 fallback 行为。`chunk_schema.sync_chunk_metadata()` 仅保留轻量 `parsed_document_id/page_number/bbox/table_refs/image_refs`，不会把整棵解析树复制到每个 Chunk。
 
@@ -1281,13 +1288,13 @@ P1 新增测试使用 fake service、monkeypatch/内存 backend，不依赖真�
 
 明确预留但本阶段不强制完成的能力包括：真实 OCR 引擎部署与语言包管理、跨页表格语义合并、复杂多栏版面/旋转页面、表格视觉纠错、图表理解和视觉 LLM captioning。
 
-## 3.6.3 P1 Chunk、Metadata 和 Contextual Retrieval 模块
+### 3.6.3 P1 Chunk、Metadata 和 Contextual Retrieval 模块
 
-### 现状检查与增量策略
+#### 现状检查与增量策略
 
 本模块必须保留既有 `Chunk`、`DocumentChunker`、`ChunkerFactory` 以及 recursive/markdown_header/semantic/parent_child/sliding_window 策略的行为。新增能力通过结构化 metadata、策略适配器和可选 contextualizer 接入，不改变默认 ingestion/query 主链路；默认 contextual retrieval 关闭，不调用外部 LLM。
 
-### 统一 ChunkMetadata 契约
+#### 统一 ChunkMetadata 契约
 
 `src/ingestion/chunking/chunk_metadata.py` 定义 `ChunkMetadata`，至少覆盖以下字段：
 
@@ -1300,35 +1307,62 @@ P1 新增测试使用 fake service、monkeypatch/内存 backend，不依赖真�
 
 `normalize_chunk_metadata()` 负责把历史 `source_path/doc_id/page_range/allowed_users/allowed_roles` 等别名映射到 canonical 字段；`validate_chunk_metadata()` 在 chunk、upsert/vector 和 query return 边界校验必填字段、页码、bbox、ACL 枚举和时间格式；`to_vector_metadata()` 将 list/dict 展平为 JSON 或 text 字段，满足 Chroma 等后端的 primitive metadata 约束。
 
-### 策略、质量与上下文
+#### 策略、质量与上下文
 
 - 新增 `section_aware`、`table_aware`、`code_aware`、`contextual_chunk`；表格保留表头和稳定 `table_id`，fenced code 保持代码边界，父子检索通过 `parent_child_retrieval.py` 提供父块索引和非破坏性的上下文截取。
 - `chunk_quality.py` 输出 character/token/sentence/heading、duplicate/garbled/punctuation ratio、semantic boundary score，并产生 too-short/too-long/garbled/duplicate/orphan/incomplete-table/incomplete-code flags。
 - `ChunkContextualizer` 协议提供 `NoopContextualizer`、`RuleBasedContextualizer`、`LLMContextualizer`。LLM 适配器只接受注入 callable，必须具备缓存、超时、token budget、单文档成本上限和 fallback；contextual text 不能覆盖原始内容 hash 和稳定 chunk ID。
 
-### 配置、测试与验收
+#### 配置、测试与验收
 
 配置位于 `ingestion.chunking.metadata`、`quality`、`section_aware`、`table_aware`、`code_aware`、`parent_child_retrieval` 和 `contextual_retrieval`。默认 strategy 仍为 `recursive`，`contextual_retrieval.enabled=false`、provider 为 `noop`。测试覆盖 canonical alias、vector flatten、非法 metadata、质量 flags、四种新策略、contextual cache/timeout/fallback 和父块不变性；测试不依赖外部 LLM/OCR/API。
 
-## 3.6.4 P1 检索增强和生产向量后端预留模块
+### 3.6.4 P1 检索增强和生产向量后端预留模块
 
-### 统一检索与安全过滤
+#### 统一检索与安全过滤
 
 `src/core/query_engine/retriever.py` 定义统一 `Retriever.search()` 约定；`RetrievalFilter` 支持 tenant/document/source type/version/tags/time range/department，并在请求入口合并可信 `RequestContext`。Dense、Sparse、Hybrid 先尽可能使用后端 native filter，再对 hydrated result 做 post-filter；ACL 不得被用户参数覆盖，结果必须携带 `source/document_id/version_id/page_number/retrieval_route/trace`。
 
-### 查询增强、术语保护与排序
+#### 查询增强、术语保护与排序
 
 - `NoopQueryRewriter`、`RuleBasedQueryRewriter`、`LLMQueryRewriter` 统一 rewrite result，支持缩写/同义词/候选 query、缓存、超时、token budget 和失败回退；默认关闭。
 - `DomainTokenizer` 由 QueryProcessor 与 SparseEncoder 共用，保护 `gpt-4`、`machine-learning`、`Qwen3.7`、`text-embedding-v4` 等术语，并支持 user dictionary、stopwords 和可选 char n-gram。
 - `ScoreBooster` 在 fusion 后按 title/heading/tag/exact phrase/source type 调整分数，记录 `boost_reasons`；所有调整必须可配置且默认关闭。
 
-### 生产向量后端边界
+#### 生产向量后端边界
 
 Chroma 与 SQLite FTS5/BM25 继续作为默认 local-first 后端。`VectorStoreFactory` 登记 `qdrant`、`opensearch`、`pgvector` 三个 provider，但本阶段仅实现配置校验、统一接口和明确 `NotImplementedError` 占位，不引入真实客户端、不声称已完成生产连接。后续 provider 必须实现 `BaseVectorStore` 的 upsert/query、metadata filter、批量/幂等策略和错误映射。
 
-### 消融评估与验收
+#### 消融评估与验收
 
 `scripts/run_ablation_eval.py` 保留 dense/bm25/hybrid/hybrid_rerank 四种模式，新增 dense/sparse/fusion top-k、rrf-k、query rewrite、tokenizer config、score boost 和 vector backend 运行参数；JSON/Markdown 输出保留 IR 指标，并增加 candidate_count、rerank_latency_ms、latency_p50_ms、latency_p95_ms、latency_p99_ms、cost_estimate 和 ablation_config。单元测试使用 fake retriever/backend，不调用真实生产服务。
+
+### 3.7 文档版本、任务重试与可靠摄取
+
+当前实现新增 `src/ingestion/storage/` 下的 SQLite 文档版本存储、审计日志和索引清理抽象，并新增 `src/ingestion/task_queue_backend.py`、`retry_policy.py`、`errors.py` 与 `task_recovery.py`。
+
+#### 版本模型与幂等
+
+- `document_records` 表表示逻辑文档，使用 `(tenant_id, source_id, external_document_id)` 唯一约束。
+- `document_versions` 表保存 `content_hash`、`metadata_hash`、`parser_version`、`chunker_version`、`embedding_model` 完整 fingerprint，并使用唯一约束阻止重复解析、embedding 和索引写入。
+- 新版本先进入 `processing`，完成 vector、sparse、image 和 cache 写入后才变为 `active` 并切换 `current_version_id`。
+- 失败版本变为 `failed`，旧的 current version 不会被切换或破坏；删除默认是 soft delete，rollback 只切换指针、不重新摄取。
+
+#### 任务可靠性
+
+`SQLiteTaskQueueBackend` 支持 `queued -> running -> succeeded`，失败时根据错误分类进入 `retrying` 或 `failed`；超过 `max_retries` 后进入 `dead_letter`。running 任务通过 `worker_id`、`lease_until` 和 `heartbeat_at` 做租约管理，worker 启动时调用 `recover_stale_tasks()` 恢复过期任务，不重复增加 retry_count。未来可实现同一 `TaskQueueBackend` 接口的 Redis/Celery 后端。
+
+#### 清理和审计
+
+`IndexCleaner` 为 vector、BM25/FTS5、image、parser/embedding cache 提供统一清理边界；目前提供 `NoopIndexCleaner` 和本地 adapter。`SQLiteAuditLogStore` 使用独立的 `audit_logs` 表，不与 debug trace 混写，至少保存 `audit_id/action/document_id/version_id/tenant_id/actor/created_at/detail_json`。
+
+#### 验证
+
+离线测试覆盖相同 fingerprint 幂等、内容变化生成新版本、rollback、删除清理和审计、可重试错误、不可重试错误、指数退避、dead-letter、lease 过期恢复和人工重排队：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/unit/test_document_versions.py tests/unit/test_reliable_task_queue.py
+```
 
 ## 4. 测试方案
 
@@ -3694,31 +3728,3 @@ RAG 系统的上限取决于其对特定业务数据的理解深度。未来的�
     - **未来演进**：不再硬编码使用混合检索。Server 可以将 `keyword_search` 和 `semantic_search` 作为独立工具暴露。Agent 可以根据用户意图自主判断：如果是搜人名，只用关键词搜；如果是搜概念，通过语义搜。这种工具使用的灵活性正是 Agentic RAG 的核心魅力。
 
 这种演进方向将把本项目从一个“智能搜索引擎”升级为一个“智能研究助理”的基础设施底座。
-
-
-## 3.7 文档版本、任务重试与可靠摄取
-
-当前实现新增 `src/ingestion/storage/` 下的 SQLite 文档版本存储、审计日志和索引清理抽象，并新增 `src/ingestion/task_queue_backend.py`、`retry_policy.py`、`errors.py` 与 `task_recovery.py`。
-
-### 版本模型与幂等
-
-- `document_records` 表表示逻辑文档，使用 `(tenant_id, source_id, external_document_id)` 唯一约束。
-- `document_versions` 表保存 `content_hash`、`metadata_hash`、`parser_version`、`chunker_version`、`embedding_model` 完整 fingerprint，并使用唯一约束阻止重复解析、embedding 和索引写入。
-- 新版本先进入 `processing`，完成 vector、sparse、image 和 cache 写入后才变为 `active` 并切换 `current_version_id`。
-- 失败版本变为 `failed`，旧的 current version 不会被切换或破坏；删除默认是 soft delete，rollback 只切换指针、不重新摄取。
-
-### 任务可靠性
-
-`SQLiteTaskQueueBackend` 支持 `queued -> running -> succeeded`，失败时根据错误分类进入 `retrying` 或 `failed`；超过 `max_retries` 后进入 `dead_letter`。running 任务通过 `worker_id`、`lease_until` 和 `heartbeat_at` 做租约管理，worker 启动时调用 `recover_stale_tasks()` 恢复过期任务，不重复增加 retry_count。未来可实现同一 `TaskQueueBackend` 接口的 Redis/Celery 后端。
-
-### 清理和审计
-
-`IndexCleaner` 为 vector、BM25/FTS5、image、parser/embedding cache 提供统一清理边界；目前提供 `NoopIndexCleaner` 和本地 adapter。`SQLiteAuditLogStore` 使用独立的 `audit_logs` 表，不与 debug trace 混写，至少保存 `audit_id/action/document_id/version_id/tenant_id/actor/created_at/detail_json`。
-
-### 验证
-
-离线测试覆盖相同 fingerprint 幂等、内容变化生成新版本、rollback、删除清理和审计、可重试错误、不可重试错误、指数退避、dead-letter、lease 过期恢复和人工重排队：
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests/unit/test_document_versions.py tests/unit/test_reliable_task_queue.py
-```

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -9,6 +10,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 import yaml
+from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Repo root & path resolution
@@ -18,6 +22,9 @@ REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 
 # Default absolute path to settings.yaml
 DEFAULT_SETTINGS_PATH: Path = REPO_ROOT / "config" / "settings.yaml"
+
+# Committed template used as a fallback when settings.yaml is absent
+EXAMPLE_SETTINGS_PATH: Path = REPO_ROOT / "config" / "settings.example.yaml"
 
 DEFAULT_SUPPORTED_EXTENSIONS: List[str] = [
     ".pdf",
@@ -1174,11 +1181,24 @@ def load_settings(path: str | Path | None = None) -> Settings:
         path: Path to settings YAML.  Defaults to
             ``<repo>/config/settings.yaml`` (absolute, CWD-independent).
     """
+    # Environment variables already set in the process take precedence;
+    # .env only fills in the gaps (load_dotenv default: override=False).
+    load_dotenv(REPO_ROOT / ".env")
+
     settings_path = Path(path) if path is not None else DEFAULT_SETTINGS_PATH
     if not settings_path.is_absolute():
         settings_path = resolve_path(settings_path)
     if not settings_path.exists():
-        raise SettingsError(f"Settings file not found: {settings_path}")
+        if path is None and EXAMPLE_SETTINGS_PATH.exists():
+            logger.warning(
+                "Settings file not found: %s — falling back to %s. "
+                "Copy config/settings.example.yaml to config/settings.yaml to customize.",
+                settings_path,
+                EXAMPLE_SETTINGS_PATH,
+            )
+            settings_path = EXAMPLE_SETTINGS_PATH
+        else:
+            raise SettingsError(f"Settings file not found: {settings_path}")
 
     with settings_path.open("r", encoding="utf-8") as handle:
         raw_yaml = _expand_env_placeholders(handle.read())
