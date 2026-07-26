@@ -306,8 +306,72 @@ class EvalRunner:
             logger.warning("Evaluation failed for '%s': %s", test_case.query[:40], exc)
             qr.metrics = {}
 
+        # Step 5: Source-level IR metrics.
+        #
+        # Chunk IDs are exact but derived from content hashes, so a golden set
+        # written in them expires the moment a document is re-chunked. Naming
+        # the documents that must be retrieved survives re-chunking and is what
+        # a hand-authored set can realistically state -- which is why every
+        # expected_chunk_ids field in the shipped set was left empty, and why
+        # no IR metric was ever computed.
+        #
+        # These are reported under a source_ prefix because "we retrieved from
+        # the right document" is a weaker claim than "we retrieved the right
+        # chunk", and the two must not be read as the same number.
+        if test_case.expected_sources:
+            qr.metrics.update(
+                self._source_level_metrics(retrieved_chunks, test_case.expected_sources, top_k)
+            )
+
         qr.elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return qr
+
+    def _source_level_metrics(
+        self,
+        retrieved_chunks: List[Any],
+        expected_sources: List[str],
+        k: int,
+    ) -> Dict[str, float]:
+        """Rank retrieved chunks by their source document and score that."""
+        from src.observability.evaluation.ir_metrics import evaluate_ranking_at_k
+
+        ranking = [self._normalize_source(self._get_source(c)) for c in retrieved_chunks]
+        relevant = {self._normalize_source(s) for s in expected_sources if s}
+        scored = evaluate_ranking_at_k(ranking, relevant, k)
+        return {f"source_{name}": value for name, value in scored.items()}
+
+    @staticmethod
+    def _normalize_source(source: Optional[str]) -> str:
+        """Reduce a source to a comparable form.
+
+        A golden set names documents the way a human would ("faq.md"), while
+        retrieval returns whatever absolute path was ingested. Comparing on the
+        file name with normalized separators lets the two meet.
+        """
+        if not source:
+            return ""
+        return str(source).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+
+    @staticmethod
+    def _get_source(chunk: Any) -> Optional[str]:
+        """Extract the originating document path from a retrieved chunk."""
+        metadata: Any = None
+        if isinstance(chunk, dict):
+            metadata = chunk.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = chunk
+        else:
+            metadata = getattr(chunk, "metadata", None)
+        if isinstance(metadata, dict):
+            for key in ("source_path", "source", "file_path"):
+                value = metadata.get(key)
+                if value:
+                    return str(value)
+        for key in ("source_path", "source", "file_path"):
+            value = getattr(chunk, key, None)
+            if value:
+                return str(value)
+        return None
 
     def _retrieve(
         self,
