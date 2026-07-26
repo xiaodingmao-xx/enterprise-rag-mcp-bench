@@ -266,6 +266,11 @@ ingestion:
     job_db_path: "./data/db/ingestion_jobs.db"
     upload_dir: "./data/uploads/ingestion"
     storage_lock_scope: "collection"
+    # Jobs left "running" by a killed process are failed at startup once
+    # their row has gone this long without a progress update. Keep it well
+    # above the slowest single-document ingest: another live process may
+    # share this database and must not have its work reclaimed.
+    stale_job_timeout_seconds: 1800
   task_queue:
     backend: "sqlite"
     db_path: "./data/db/ingestion_tasks.db"

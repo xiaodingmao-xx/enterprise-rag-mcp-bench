@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import uuid
 from contextlib import closing
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -21,6 +22,9 @@ JobRunner = Callable[
     [str, str, bool, TraceContext, Callable[[str, int, int], None]],
     PipelineResult,
 ]
+
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now() -> str:
@@ -163,6 +167,55 @@ class IngestionJobStore:
 
     def mark_failed(self, job_id: str, error: str) -> None:
         self.mark_finished(job_id, status="failed", error=error)
+
+    def reclaim_stale_jobs(self, *, stale_after_seconds: int = 1800) -> List[str]:
+        """Fail jobs that no live worker can still be running.
+
+        Work is dispatched to an in-process ThreadPoolExecutor, so a killed
+        process takes its futures with it while the rows stay 'running'
+        forever -- the UI shows a job that will never finish and never errors.
+
+        Liveness is judged by ``updated_at``: the pipeline reports progress at
+        each of its seven stages, so an executing job keeps its row fresh. A
+        row untouched for ``stale_after_seconds`` is presumed orphaned. The
+        window is deliberately generous because another *live* process may
+        share this database -- a job still making progress must never be
+        reclaimed out from under it.
+
+        Returns the reclaimed job_ids.
+        """
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(seconds=max(int(stale_after_seconds), 1))
+        ).isoformat()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT job_id FROM ingestion_jobs
+                WHERE status IN ('queued', 'running') AND updated_at < ?
+                """,
+                (cutoff,),
+            ).fetchall()
+            job_ids = [str(row["job_id"]) for row in rows]
+            if job_ids:
+                now = _utc_now()
+                conn.executemany(
+                    """
+                    UPDATE ingestion_jobs
+                    SET status = 'failed', error = ?, finished_at = ?, updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    [
+                        (
+                            "Interrupted: no worker reported progress before the process ended.",
+                            now,
+                            now,
+                            job_id,
+                        )
+                        for job_id in job_ids
+                    ],
+                )
+                conn.commit()
+        return job_ids
 
     def update_job(self, job_id: str, **fields: Any) -> None:
         if not fields:
@@ -312,6 +365,25 @@ class IngestionTaskQueue:
         )
         self._futures: Dict[str, Future[Any]] = {}
         self._futures_lock = threading.Lock()
+        self.reclaimed_on_start = self._reclaim_stale_jobs()
+
+    def _reclaim_stale_jobs(self) -> List[str]:
+        """Close out jobs orphaned by an earlier process, at startup."""
+        timeout = int(self._config.get("stale_job_timeout_seconds", 1800) or 1800)
+        try:
+            reclaimed = self.store.reclaim_stale_jobs(stale_after_seconds=timeout)
+        except (sqlite3.Error, AttributeError):
+            # A custom store need not implement reclamation, and a startup
+            # sweep must never stop the queue from coming up.
+            logger.warning("Could not reclaim stale ingestion jobs", exc_info=True)
+            return []
+        if reclaimed:
+            logger.warning(
+                "Marked %d interrupted ingestion job(s) as failed: %s",
+                len(reclaimed),
+                ", ".join(reclaimed[:10]),
+            )
+        return reclaimed
 
     @property
     def _config(self) -> Dict[str, Any]:
