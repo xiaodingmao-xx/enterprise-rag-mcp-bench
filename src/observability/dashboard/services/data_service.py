@@ -52,6 +52,9 @@ class DataService:
         from src.ingestion.document_manager import DocumentManager
         from src.ingestion.storage.image_storage import ImageStorage
         from src.ingestion.storage.sparse_indexer_factory import create_sparse_indexer
+        from src.ingestion.storage.sqlite_document_version_store import (
+            SQLiteDocumentVersionStore,
+        )
         from src.libs.loader.file_integrity import SQLiteIntegrityChecker
         from src.libs.vector_store.vector_store_factory import VectorStoreFactory
 
@@ -68,10 +71,17 @@ class DataService:
         integrity = SQLiteIntegrityChecker(
             db_path=str(resolve_path("data/db/ingestion_history.db"))
         )
+        # The pipeline always writes versions, so deletion has to retire them
+        # too; otherwise a deleted document can never be re-ingested.
+        version_store = SQLiteDocumentVersionStore(
+            db_path=str(resolve_path("data/db/document_versions.db"))
+        )
 
         self._chroma = chroma
         self._images = images
-        self._manager = DocumentManager(chroma, bm25, images, integrity)
+        self._manager = DocumentManager(
+            chroma, bm25, images, integrity, version_store=version_store
+        )
         self._current_collection = target_collection
 
     # ------------------------------------------------------------------
@@ -227,15 +237,26 @@ class DataService:
         except Exception as exc:
             summary["errors"].append(f"ChromaDB: {exc}")
 
-        # 2. Clear BM25 indexes (remove entire bm25 directory)
+        # 2. Clear the sparse index. The JSON BM25 directory is only used by the
+        # json_bm25 backend; the shipped default is sqlite_fts5, whose data lives
+        # in a separate database. Clearing only the directory used to leave the
+        # FTS5 index intact, so sparse hits kept resolving to deleted vectors.
         try:
             bm25_dir = resolve_path("data/db/bm25")
             if bm25_dir.exists():
                 shutil.rmtree(bm25_dir)
                 bm25_dir.mkdir(parents=True, exist_ok=True)
+
+            fts5_settings = getattr(getattr(settings, "retrieval", None), "fts5", None)
+            fts5_db = resolve_path(
+                getattr(fts5_settings, "db_path", "./data/db/sparse_fts5.db")
+            )
+            for path in (fts5_db, Path(f"{fts5_db}-wal"), Path(f"{fts5_db}-shm")):
+                if path.exists():
+                    path.unlink()
             summary["bm25_cleared"] = True
         except Exception as exc:
-            summary["errors"].append(f"BM25: {exc}")
+            summary["errors"].append(f"Sparse index: {exc}")
 
         # 3. Clear image storage (SQLite DB + image files)
         try:
@@ -250,11 +271,21 @@ class DataService:
         except Exception as exc:
             summary["errors"].append(f"Images: {exc}")
 
-        # 4. Clear file integrity database
+        # 4. Clear file integrity database plus the other per-document state
+        # stores. The version store especially: leaving it behind means every
+        # re-ingest after a reset is skipped as an already-active version.
         try:
-            integrity_db = resolve_path("data/db/ingestion_history.db")
-            if integrity_db.exists():
-                integrity_db.unlink()
+            state_dbs = [
+                resolve_path("data/db/ingestion_history.db"),
+                resolve_path("data/db/document_versions.db"),
+                resolve_path("data/db/ingestion_jobs.db"),
+                resolve_path("data/db/ingestion_audit.db"),
+                resolve_path("data/cache/metadata_enrichment_cache.sqlite"),
+            ]
+            for db_path in state_dbs:
+                for path in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+                    if path.exists():
+                        path.unlink()
             summary["integrity_cleared"] = True
         except Exception as exc:
             summary["errors"].append(f"Integrity: {exc}")

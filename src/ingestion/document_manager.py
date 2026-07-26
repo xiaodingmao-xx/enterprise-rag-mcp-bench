@@ -301,10 +301,19 @@ class DocumentManager:
         # 4. FileIntegrity – remove the ingestion record
         try:
             result.integrity_removed = self.integrity.remove_record(
-                source_hash
+                source_hash, collection
             )
         except Exception as e:
             result.errors.append(f"FileIntegrity remove failed: {e}")
+
+        # 5. Version store – retire versions for this content.  Without this the
+        # version row stays 'active' and re-ingesting the same file is skipped
+        # as already-indexed, so the document never comes back.
+        if self.version_store is not None:
+            try:
+                self.version_store.delete_versions_by_content_hash(source_hash)
+            except Exception as e:
+                result.errors.append(f"Version store delete failed: {e}")
 
         if result.errors:
             result.success = False

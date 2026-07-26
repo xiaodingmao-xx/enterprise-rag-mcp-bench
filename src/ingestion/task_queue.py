@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional
 from src.core.settings import Settings, load_settings, resolve_path
 from src.core.trace import TraceCollector, TraceContext
 from src.ingestion.pipeline import IngestionPipeline, PipelineResult
+from src.security.context import RequestContext
 
 JobRunner = Callable[
     [str, str, bool, TraceContext, Callable[[str, int, int], None]],
@@ -24,6 +25,44 @@ JobRunner = Callable[
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _context_to_json(context: Optional[RequestContext]) -> Optional[str]:
+    """Serialize the identity a worker needs to reproduce the caller's context."""
+    if context is None:
+        return None
+    return json.dumps(
+        {
+            "tenant_id": context.tenant_id,
+            "user_id": context.user_id,
+            "roles": list(context.roles),
+            "department": context.department,
+            "auth_source": context.auth_source,
+            "auth_mode": context.auth_mode,
+            "authenticated": context.authenticated,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _context_from_json(payload: Optional[str]) -> Optional[RequestContext]:
+    if not payload:
+        return None
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return RequestContext(
+        tenant_id=data.get("tenant_id"),
+        user_id=data.get("user_id"),
+        roles=tuple(data.get("roles") or ()),
+        department=data.get("department"),
+        auth_source=str(data.get("auth_source") or "unknown"),
+        authenticated=bool(data.get("authenticated", False)),
+        auth_mode=str(data.get("auth_mode") or "unknown"),
+    )
 
 
 class IngestionJobStore:
@@ -41,7 +80,13 @@ class IngestionJobStore:
         collection: str,
         force: bool = False,
         original_name: Optional[str] = None,
+        request_context: Optional[RequestContext] = None,
     ) -> str:
+        """Create a queued job, recording who submitted it.
+
+        The owning tenant is persisted rather than inferred at read time, so a
+        job can be authorized against its real owner even after a restart.
+        """
         job_id = uuid.uuid4().hex
         now = _utc_now()
         with closing(self._connect()) as conn:
@@ -51,10 +96,10 @@ class IngestionJobStore:
                     job_id, file_path, original_name, collection, force,
                     status, progress_stage, progress_current, progress_total,
                     trace_id, error, result_json, created_at, started_at,
-                    finished_at, updated_at
+                    finished_at, updated_at, tenant_id, user_id, context_json
                 )
                 VALUES (?, ?, ?, ?, ?, 'queued', NULL, 0, 0, NULL, NULL, NULL,
-                        ?, NULL, NULL, ?)
+                        ?, NULL, NULL, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -64,6 +109,9 @@ class IngestionJobStore:
                     1 if force else 0,
                     now,
                     now,
+                    getattr(request_context, "tenant_id", None),
+                    getattr(request_context, "user_id", None),
+                    _context_to_json(request_context),
                 ),
             )
             conn.commit()
@@ -141,12 +189,19 @@ class IngestionJobStore:
         *,
         collection: Optional[str] = None,
         limit: int = 50,
+        tenant_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         sql = "SELECT * FROM ingestion_jobs"
+        clauses: List[str] = []
         params: List[Any] = []
         if collection:
-            sql += " WHERE collection = ?"
+            clauses.append("collection = ?")
             params.append(collection)
+        if tenant_id is not None:
+            clauses.append("tenant_id IS ?")
+            params.append(tenant_id)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY created_at DESC LIMIT ?"
         params.append(int(limit))
         with closing(self._connect()) as conn:
@@ -174,10 +229,19 @@ class IngestionJobStore:
                     created_at TEXT NOT NULL,
                     started_at TEXT,
                     finished_at TEXT,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    tenant_id TEXT,
+                    user_id TEXT,
+                    context_json TEXT
                 )
                 """
             )
+            # Databases created before ownership tracking keep their rows; the
+            # added columns stay NULL, which reads as "owner unknown".
+            existing = {row["name"] for row in conn.execute("PRAGMA table_info(ingestion_jobs)")}
+            for column in ("tenant_id", "user_id", "context_json"):
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE ingestion_jobs ADD COLUMN {column} TEXT")
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_ingestion_jobs_status
@@ -188,6 +252,12 @@ class IngestionJobStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_ingestion_jobs_collection
                 ON ingestion_jobs(collection)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_ingestion_jobs_tenant
+                ON ingestion_jobs(tenant_id)
                 """
             )
             conn.commit()
@@ -260,12 +330,20 @@ class IngestionTaskQueue:
         collection: str = "default",
         force: bool = False,
         original_name: Optional[str] = None,
+        request_context: Optional[RequestContext] = None,
     ) -> str:
+        """Queue a file for ingestion on behalf of ``request_context``.
+
+        The context is carried into the worker so that ACL metadata is written
+        with the submitting tenant. Without it the pipeline falls back to the
+        configured local-dev identity and every document lands in one tenant.
+        """
         job_id = self.store.create_job(
             file_path=str(file_path),
             collection=collection,
             force=force,
             original_name=original_name,
+            request_context=request_context,
         )
         future = self._executor.submit(
             self._run_job,
@@ -274,6 +352,7 @@ class IngestionTaskQueue:
             collection,
             force,
             original_name,
+            request_context,
         )
         with self._futures_lock:
             self._futures[job_id] = future
@@ -287,8 +366,13 @@ class IngestionTaskQueue:
         *,
         collection: Optional[str] = None,
         limit: int = 50,
+        tenant_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        return self.store.list_jobs(collection=collection, limit=limit)
+        return self.store.list_jobs(
+            collection=collection,
+            limit=limit,
+            tenant_id=tenant_id,
+        )
 
     def wait(self, job_id: str, timeout: Optional[float] = None) -> Optional[Any]:
         with self._futures_lock:
@@ -307,6 +391,7 @@ class IngestionTaskQueue:
         collection: str,
         force: bool,
         original_name: Optional[str],
+        request_context: Optional[RequestContext] = None,
     ) -> None:
         trace = TraceContext(trace_type="ingestion")
         trace.metadata["job_id"] = job_id
@@ -314,14 +399,26 @@ class IngestionTaskQueue:
         trace.metadata["stored_path"] = file_path
         trace.metadata["collection"] = collection
         trace.metadata["source"] = "concurrent_upload_queue"
+        if request_context is not None:
+            trace.metadata["tenant_id"] = request_context.tenant_id
         self.store.mark_running(job_id, trace.trace_id)
 
         def on_progress(stage: str, current: int, total: int) -> None:
             self.store.update_progress(job_id, stage, current, total)
 
         try:
-            runner = self._runner or self._run_pipeline
-            result = runner(file_path, collection, force, trace, on_progress)
+            if self._runner is None:
+                result = self._run_pipeline(
+                    file_path,
+                    collection,
+                    force,
+                    trace,
+                    on_progress,
+                    request_context=request_context,
+                )
+            else:
+                # Injected runners keep the original five-argument contract.
+                result = self._runner(file_path, collection, force, trace, on_progress)
             self._trace_collector.collect(trace)
             if result.success:
                 skipped = result.stages.get("integrity", {}).get("skipped", False)
@@ -348,11 +445,14 @@ class IngestionTaskQueue:
         force: bool,
         trace: TraceContext,
         on_progress: Callable[[str, int, int], None],
+        *,
+        request_context: Optional[RequestContext] = None,
     ) -> PipelineResult:
         pipeline = IngestionPipeline(
             self.settings,
             collection=collection,
             force=force,
+            request_context=request_context,
         )
         try:
             return pipeline.run(file_path, trace=trace, on_progress=on_progress)

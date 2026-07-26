@@ -303,6 +303,55 @@ class SQLiteDocumentVersionStore(DocumentVersionStore):
         self._audit("delete_all_versions", document_id, None, tenant_id, actor)
         return self._record(row)
 
+    def delete_versions_by_content_hash(self, content_hash: str, *, tenant_id: str = "", actor: str = "system") -> list[str]:
+        """Mark every version carrying ``content_hash`` as deleted.
+
+        Deletion elsewhere in the system is keyed by the file content hash (the
+        ``doc_hash`` stored on chunks), while versions are keyed by document_id.
+        This bridges the two so that removing a document's chunks also retires
+        its version rows -- otherwise the version stays ``active`` and a later
+        re-ingest of the same file is skipped as already-indexed, leaving the
+        document permanently missing from the index.
+
+        Returns the affected document_ids.
+        """
+        if not content_hash:
+            return []
+        now = _utc_now()
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT DISTINCT document_id FROM document_versions WHERE content_hash=? AND status<>'deleted'",
+                (content_hash,),
+            ).fetchall()
+            document_ids = [str(row["document_id"]) for row in rows]
+            if not document_ids:
+                conn.execute("COMMIT")
+                return []
+            conn.execute(
+                "UPDATE document_versions SET status='deleted' WHERE content_hash=?",
+                (content_hash,),
+            )
+            for document_id in document_ids:
+                replacement = conn.execute(
+                    """SELECT version_id FROM document_versions WHERE document_id=? AND status='active' ORDER BY created_at DESC LIMIT 1""",
+                    (document_id,),
+                ).fetchone()
+                if replacement:
+                    conn.execute(
+                        "UPDATE document_records SET current_version_id=?, status='active', updated_at=?, deleted_at=NULL WHERE document_id=?",
+                        (replacement[0], now, document_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE document_records SET current_version_id=NULL, status='deleted', updated_at=?, deleted_at=? WHERE document_id=?",
+                        (now, now, document_id),
+                    )
+            conn.execute("COMMIT")
+        for document_id in document_ids:
+            self._audit("delete_versions_by_content_hash", document_id, None, tenant_id, actor)
+        return document_ids
+
     def get_record(self, document_id: str) -> Optional[DocumentRecord]:
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM document_records WHERE document_id=?", (document_id,)).fetchone()

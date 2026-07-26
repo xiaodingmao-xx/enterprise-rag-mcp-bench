@@ -468,7 +468,7 @@ class IngestionPipeline:
             file_hash = self.integrity_checker.compute_sha256(str(file_path))
             logger.info(f"  File hash: {file_hash[:16]}...")
             
-            if not self.force and self.integrity_checker.should_skip(file_hash):
+            if not self.force and self.integrity_checker.should_skip(file_hash, self.collection):
                 logger.info(f"  ⏭️  File already processed, skipping (use force=True to reprocess)")
                 integrity_data = {
                     "method": "sha256",
@@ -584,6 +584,7 @@ class IngestionPipeline:
                     file_hash,
                     str(file_path),
                     DOCUMENT_QUALITY_REJECTION_MESSAGE,
+                    self.collection,
                 )
                 return PipelineResult(
                     success=False,
@@ -957,11 +958,32 @@ class IngestionPipeline:
                     trace=trace,
                 )
             else:
-                source_hash = hashlib.sha256(str(file_path).encode("utf-8")).hexdigest()[:8]
+                # BM25Indexer drops stale postings by matching
+                # chunk_id.startswith(doc_id), and chunk IDs are built from the
+                # content hash -- so doc_id must be that hash. The old code
+                # passed a truncated hash of the file *path*, which never
+                # matched, leaving every previous ingest's postings in place.
+                #
+                # A changed file also needs its previous version cleared: the
+                # new content hash does not identify the old chunks either.
+                # (The FTS5 backend handles this by deleting on source_path.)
+                previous_hash = None
+                get_hash_by_path = getattr(self.integrity_checker, "get_hash_by_path", None)
+                if callable(get_hash_by_path):
+                    previous_hash = get_hash_by_path(str(file_path), self.collection)
+                if previous_hash and previous_hash != file_hash:
+                    try:
+                        sparse_indexer.remove_document(previous_hash, self.collection)
+                    except Exception:
+                        logger.warning(
+                            "Could not remove sparse postings for the previous version of %s",
+                            file_path,
+                            exc_info=True,
+                        )
                 sparse_indexer.add_documents(
                     sparse_stats,
                     collection=self.collection,
-                    doc_id=source_hash,
+                    doc_id=file_hash,
                     trace=trace,
                 )
             _elapsed_sparse = (time.perf_counter() - _t0_sparse) * 1000.0
@@ -1105,7 +1127,9 @@ class IngestionPipeline:
                 except Exception:
                     logger.exception("Failed to persist document version failure")
             if failed_hash:
-                self.integrity_checker.mark_failed(failed_hash, str(file_path), str(e))
+                self.integrity_checker.mark_failed(
+                    failed_hash, str(file_path), str(e), self.collection
+                )
             
             return PipelineResult(
                 success=False,

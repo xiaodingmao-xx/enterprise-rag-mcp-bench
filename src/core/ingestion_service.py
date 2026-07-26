@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import re
 import uuid
 from pathlib import Path
@@ -55,11 +56,14 @@ class IngestionService:
                 if not path.is_file():
                     raise APIError("INGESTION_FAILED", "The ingestion source file was not found")
             queue_job_id = await asyncio.to_thread(
-                queue.submit_file,
-                path,
-                collection=collection,
-                force=bool(payload.get("force", False)),
-                original_name=str(payload.get("filename") or path.name),
+                functools.partial(
+                    queue.submit_file,
+                    path,
+                    collection=collection,
+                    force=bool(payload.get("force", False)),
+                    original_name=str(payload.get("filename") or path.name),
+                    request_context=context,
+                )
             )
             if queue_job_id != job_id:
                 self._jobs[queue_job_id] = {**record, "job_id": queue_job_id}
@@ -75,23 +79,46 @@ class IngestionService:
 
     async def get_job(self, job_id: str, context: RequestContext) -> dict[str, Any]:
         record = self._jobs.get(job_id)
-        if record is None and self.queue is not None:
-            raw = await asyncio.to_thread(self.queue.get_job, job_id)
-            if raw is not None:
-                record = {**raw, "tenant_id": str(context.tenant_id or "local")}
-        if record is None:
-            raise APIError("INGESTION_JOB_NOT_FOUND", "Ingestion job not found")
-        if str(record.get("tenant_id")) != str(context.tenant_id):
-            raise APIError("TENANT_MISMATCH", "The ingestion job belongs to another tenant")
         if self.queue is not None:
             raw = await asyncio.to_thread(self.queue.get_job, job_id)
-            if raw:
-                record = {**record, **raw}
+            if raw is not None:
+                # Never restamp the caller's tenant onto a persisted job: that
+                # would make the ownership check below unconditionally pass.
+                record = {**(record or {}), **raw}
+        if record is None:
+            raise APIError("INGESTION_JOB_NOT_FOUND", "Ingestion job not found")
+        if not self._owns_job(record, context):
+            # Report as missing rather than as a tenant mismatch so the endpoint
+            # cannot be used to probe which job IDs exist.
+            raise APIError("INGESTION_JOB_NOT_FOUND", "Ingestion job not found")
         return dict(record)
 
     async def list_jobs(self, context: RequestContext, *, limit: int = 50) -> list[dict[str, Any]]:
-        return [
-            item
-            for item in self._jobs.values()
-            if str(item.get("tenant_id")) == str(context.tenant_id)
-        ][:limit]
+        records: dict[str, dict[str, Any]] = {
+            str(job_id): dict(item) for job_id, item in self._jobs.items()
+        }
+        if self.queue is not None:
+            persisted = await asyncio.to_thread(
+                functools.partial(
+                    self.queue.list_jobs,
+                    limit=max(int(limit), 1),
+                    tenant_id=context.tenant_id,
+                )
+            )
+            for raw in persisted or []:
+                job_id = str(raw.get("job_id"))
+                records[job_id] = {**records.get(job_id, {}), **raw}
+        return [item for item in records.values() if self._owns_job(item, context)][:limit]
+
+    @staticmethod
+    def _owns_job(record: dict[str, Any], context: RequestContext) -> bool:
+        """Whether ``context`` may see this job.
+
+        Jobs written before ownership was persisted have no tenant recorded.
+        They stay invisible to tenant-scoped callers rather than being granted
+        to whoever asks first.
+        """
+        owner = record.get("tenant_id")
+        if owner is None:
+            return False
+        return str(owner) == str(context.tenant_id)

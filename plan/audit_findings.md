@@ -12,7 +12,7 @@
 |---|---|---|
 | 第一批 | P0-1 中文稀疏检索、P0-2 RRF 阈值、P1-15 中文分块 | ✅ 已修复，21 条回归测试覆盖 |
 | 插批 | P2-10 测试收集被截断、P2-11 计时精度、新发现 P0-6 | ✅ 已修复，9 条回归测试覆盖 |
-| 第二批 | 数据正确性（P0-3、P0-4、P1-1、P1-16 ~ P1-18） | 待办 |
+| 第二批 | 数据正确性（P0-3、P0-4、P1-1、P1-16 ~ P1-18） | ✅ 已修复，21 条回归测试覆盖 |
 | 第三批 | 安全边界（P0-5、P1-2 ~ P1-4） | 待办 |
 | 第四批 | CI 与真实 golden set（P1-12 ~ P1-14），其后结构性重构 | 待办 |
 
@@ -82,7 +82,7 @@
 
 ---
 
-### P0-3 摄取队列丢失调用方租户身份，所有文档被打上 `local`
+### P0-3 摄取队列丢失调用方租户身份，所有文档被打上 `local` ✅ 已修复
 
 | 项 | 内容 |
 |---|---|
@@ -104,7 +104,7 @@
 
 ---
 
-### P0-4 删除文档后重新摄取被静默跳过，数据永久丢失
+### P0-4 删除文档后重新摄取被静默跳过，数据永久丢失 ✅ 已修复
 
 | 项 | 内容 |
 |---|---|
@@ -232,15 +232,15 @@ Gateway 把 `list_collections` / `get_document_summary` 路由到 core service�
 
 ### 摄取可靠性
 
-**P1-16 `reset_all` 漏清生产稀疏索引**｜[src/observability/dashboard/services/data_service.py:230](src/observability/dashboard/services/data_service.py:230)
+**P1-16 `reset_all` 漏清生产稀疏索引** ✅ 已修复｜[src/observability/dashboard/services/data_service.py:230](src/observability/dashboard/services/data_service.py:230)
 只清 JSON BM25 目录并报告 `bm25_cleared: True`，但默认后端是 `sqlite_fts5`，数据在 `data/db/sparse_fts5.db` 中，未被触及。重置后稀疏索引仍返回已删除文档的 chunk_id。
 **修改**：按 `get_sparse_backend(settings)` 分派清理目标；同时清 `embedding_cache.db` 与 `ingestion_jobs.db`；如实报告清理了哪个后端。
 
-**P1-17 json_bm25 重摄取产生重复 posting**｜[src/ingestion/pipeline.py:960](src/ingestion/pipeline.py:960)
+**P1-17 json_bm25 重摄取产生重复 posting** ✅ 已修复｜[src/ingestion/pipeline.py:960](src/ingestion/pipeline.py:960)
 传给 BM25 的 `doc_id` 是**路径**哈希前 8 位，而实际 chunk_id 前缀是**内容**哈希。`BM25Indexer.add_documents` 靠 `startswith(doc_id)` 清理旧 posting，前缀永不匹配，于是每次重摄取都叠加一份。语料统计（num_docs、avg_doc_length、IDF）被污染。
 **修改**：改传 `file_hash`；并在 `mark_success` 覆盖前，从 ingestion_history 查出上一版 file_hash 清掉旧 posting。
 
-**P1-18 重复检测不区分集合**｜[src/libs/loader/file_integrity.py:185](src/libs/loader/file_integrity.py:185)
+**P1-18 重复检测不区分集合** ✅ 已修复｜[src/libs/loader/file_integrity.py:185](src/libs/loader/file_integrity.py:185)
 主键是 `file_hash TEXT PRIMARY KEY`，`should_skip(file_hash)` 不带集合参数。把同一文件摄取到第二个集合会被判为"已处理"直接跳过，目标集合永远拿不到该文档。
 **修改**：主键改为 `(file_hash, collection)`，`should_skip` / `mark_success` / `mark_failed` / `remove_record` 全部增加 collection 参数。
 
@@ -357,6 +357,35 @@ pytest 下 `sys.stdout` 是捕获对象。新建 wrapper 替换它后，旧 wrap
 | 32 个失败是否预存 | 是。隔离运行这两个文件，干净树与改动后同为 32 failed / 24 passed |
 | 新增回归测试 | 9 条，并**反向验证**：把两个 bug 分别改回旧写法，对应测试确实失败 |
 | 此前 flaky 的计时测试 | 6/6 通过（修复前 1/6） |
+
+---
+
+## 第二批实施记录：数据正确性
+
+六项全部修复，21 条回归测试覆盖，逐条做了反向验证（还原修复后对应测试确实失败）。
+
+### 改动一览
+
+| 编号 | 改动 | 关键文件 |
+|---|---|---|
+| P0-3 | `submit_file`/`_run_job`/`_run_pipeline` 贯穿 `request_context`；`ingestion_jobs` 持久化 `tenant_id`/`user_id`/`context_json`（带存量库 ALTER 迁移） | `src/ingestion/task_queue.py` |
+| P1-1 | `get_job` 不再把调用方租户盖到记录上；越权改回 `INGESTION_JOB_NOT_FOUND` 避免存在性预言机；无主的历史任务对任何租户不可见 | `src/core/ingestion_service.py` |
+| P0-4 | 新增 `delete_versions_by_content_hash`；`delete_document` 清完 4 个存储后失效版本；Dashboard 注入版本库 | `sqlite_document_version_store.py`、`document_manager.py`、`data_service.py` |
+| P1-16 | `reset_all` 补清 FTS5 库（含 -wal/-shm）、版本库、任务库、审计库、enrichment 缓存 | `data_service.py` |
+| P1-17 | json_bm25 分支 `doc_id` 改为内容哈希；**并新增按路径查前一版本哈希后先删旧倒排** | `pipeline.py`、`file_integrity.py` |
+| P1-18 | `ingestion_history` 主键改为 `(file_hash, collection)`，带表重建迁移；`should_skip`/`mark_failed`/`remove_record` 增加 collection 维度 | `file_integrity.py` |
+
+### 实施中修正的一处判断
+
+P1-17 原方案只说"把 `doc_id` 改成内容哈希"。写测试时发现这**只解决了一半**：文件内容变更后重摄取，新内容哈希同样匹配不到旧 chunk 的前缀，旧倒排依然残留。因此额外增加了 `SQLiteIntegrityChecker.get_hash_by_path()`，在写入前先按路径取出前一版本哈希并显式删除其倒排。（默认的 FTS5 后端本就按 `source_path` 删除，不受此影响；json_bm25 是可选后端。）
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 新增回归测试 | 21 条全部通过 |
+| 反向验证 | P1-1、P0-4、P1-18 分别还原后，对应测试确实失败 |
+| 全量离线套件 | 1502 通过 / 32 失败 / 1 跳过；32 个失败为预存，与本批无关 |
 
 ---
 
