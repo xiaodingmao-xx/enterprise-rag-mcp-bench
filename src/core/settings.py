@@ -229,6 +229,35 @@ class VisionEmbeddingSettings:
 
 
 @dataclass(frozen=True)
+class PageRetrievalSettings:
+    """Page screenshot late-interaction retrieval configuration."""
+
+    enabled: bool = False
+    provider: str = "colpali"
+    model: str = "vidore/colqwen2.5-v0.2"
+    device: str = "cpu"
+    dpi: int = 150
+    batch_size: int = 1
+    top_k: int = 5
+    max_pages: int = 1000
+    storage_path: str = "./data/db/lancedb"
+    page_image_dir: str = "./data/db/page_images"
+
+
+@dataclass(frozen=True)
+class VideoIngestionSettings:
+    """Video keyframe and timestamped ASR ingestion configuration."""
+
+    enabled: bool = False
+    frame_interval_seconds: float = 10.0
+    asr_model: str = "small"
+    device: str = "cpu"
+    compute_type: str = "int8"
+    max_duration_minutes: float = 60.0
+    output_dir: str = "./data/db/video_frames"
+
+
+@dataclass(frozen=True)
 class VectorStoreSettings:
     provider: str
     persist_directory: str
@@ -583,6 +612,12 @@ class Settings:
     vision_embedding: VisionEmbeddingSettings = field(
         default_factory=VisionEmbeddingSettings
     )
+    page_retrieval: PageRetrievalSettings = field(
+        default_factory=PageRetrievalSettings
+    )
+    video_ingestion: VideoIngestionSettings = field(
+        default_factory=VideoIngestionSettings
+    )
     performance: PerformanceSettings = field(default_factory=PerformanceSettings)
     response: ResponseSettings = field(default_factory=ResponseSettings)
     api: APISettings = field(default_factory=APISettings)
@@ -600,6 +635,8 @@ class Settings:
         evaluation = _require_mapping(data, "evaluation", "settings")
         observability = _require_mapping(data, "observability", "settings")
         vision_embedding = _optional_mapping(data.get("vision_embedding"))
+        page_retrieval = _optional_mapping(data.get("page_retrieval"))
+        video_ingestion = _optional_mapping(data.get("video_ingestion"))
 
         ingestion_settings = None
         if "ingestion" in data:
@@ -1068,6 +1105,45 @@ class Settings:
                 ),
                 api_key=vision_embedding.get("api_key"),
                 device=str(vision_embedding.get("device") or "cpu"),
+            ),
+            page_retrieval=PageRetrievalSettings(
+                enabled=bool(page_retrieval.get("enabled", False)),
+                provider=str(page_retrieval.get("provider") or "colpali").lower(),
+                model=str(
+                    page_retrieval.get("model") or "vidore/colqwen2.5-v0.2"
+                ),
+                device=str(page_retrieval.get("device") or "cpu"),
+                dpi=_int_or_default(page_retrieval.get("dpi"), 150, 72),
+                batch_size=_int_or_default(
+                    page_retrieval.get("batch_size"), 1, 1
+                ),
+                top_k=_int_or_default(page_retrieval.get("top_k"), 5, 1),
+                max_pages=_int_or_default(
+                    page_retrieval.get("max_pages"), 1000, 1
+                ),
+                storage_path=str(
+                    page_retrieval.get("storage_path") or "./data/db/lancedb"
+                ),
+                page_image_dir=str(
+                    page_retrieval.get("page_image_dir")
+                    or "./data/db/page_images"
+                ),
+            ),
+            video_ingestion=VideoIngestionSettings(
+                enabled=bool(video_ingestion.get("enabled", False)),
+                frame_interval_seconds=_float_or_default(
+                    video_ingestion.get("frame_interval_seconds"), 10.0, 0.1
+                ),
+                asr_model=str(video_ingestion.get("asr_model") or "small"),
+                device=str(video_ingestion.get("device") or "cpu"),
+                compute_type=str(video_ingestion.get("compute_type") or "int8"),
+                max_duration_minutes=_float_or_default(
+                    video_ingestion.get("max_duration_minutes"), 60.0, 0.1
+                ),
+                output_dir=str(
+                    video_ingestion.get("output_dir")
+                    or "./data/db/video_frames"
+                ),
             ),
             vector_store=VectorStoreSettings(
                 provider=_require_str(vector_store, "provider", "vector_store"),

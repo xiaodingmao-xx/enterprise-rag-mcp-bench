@@ -88,8 +88,11 @@ TOOL_INPUT_SCHEMA: Dict[str, Any] = {
         },
         "mode": {
             "type": "string",
-            "enum": ["contexts", "answer"],
-            "description": "Return retrieved contexts or generate a grounded answer.",
+            "enum": ["contexts", "answer", "page"],
+            "description": (
+                "Return text contexts, generate a grounded answer, or retrieve "
+                "complete PDF page screenshots."
+            ),
             "default": "contexts",
         },
         "answer_style": {
@@ -168,6 +171,7 @@ class QueryKnowledgeHubTool:
         source_conflict_detector: Optional[SourceConflictDetector] = None,
         confidence_scorer: Optional[AnswerConfidenceScorer] = None,
         prompt_injection_detector: Optional[PromptInjectionDetector] = None,
+        page_retriever: Optional[Any] = None,
     ) -> None:
         """Initialize QueryKnowledgeHubTool.
         
@@ -193,11 +197,33 @@ class QueryKnowledgeHubTool:
         self._source_conflict_detector = source_conflict_detector
         self._confidence_scorer = confidence_scorer
         self._prompt_injection_detector = prompt_injection_detector
+        self._page_retriever = page_retriever
+        self._page_collection: Optional[str] = None
         self._query_cache: Optional[LruTtlCache[tuple[Hashable, ...], MCPToolResponse]] = None
         
         # Track initialization state
         self._initialized = False
         self._current_collection: Optional[str] = None
+
+    def _ensure_page_initialized(self, collection: str) -> None:
+        """Lazily initialize optional ColPali/LanceDB page retrieval."""
+        if self._page_retriever is not None and self._page_collection in {None, collection}:
+            self._page_collection = collection
+            return
+        config = getattr(self.settings, "page_retrieval", None)
+        if config is None or not getattr(config, "enabled", False):
+            raise ValueError(
+                "Page retrieval is disabled. Set page_retrieval.enabled: true first."
+            )
+        from src.core.query_engine.page_retriever import PageRetriever
+
+        self._page_retriever = PageRetriever.from_settings(
+            self.settings,
+            collection=collection,
+        )
+        if self._page_retriever is None:
+            raise RuntimeError("Page retrieval provider could not be initialized")
+        self._page_collection = collection
 
     def _get_query_cache(self) -> Optional[LruTtlCache[tuple[Hashable, ...], MCPToolResponse]]:
         cache_settings = getattr(getattr(self.settings, "performance", None), "query_cache", None)
@@ -476,7 +502,12 @@ class QueryKnowledgeHubTool:
             # Run blocking I/O (embedding API, ChromaDB, BM25) in a thread
             # to avoid blocking the async event loop / MCP stdio transport
             _init_t0 = time.perf_counter()
-            await asyncio.to_thread(self._ensure_initialized, effective_collection)
+            initializer = (
+                self._ensure_page_initialized
+                if effective_mode == "page"
+                else self._ensure_initialized
+            )
+            await asyncio.to_thread(initializer, effective_collection)
             _init_elapsed = (time.perf_counter() - _init_t0) * 1000.0
             trace.record_stage("initialization", {
                 "collection": effective_collection,
@@ -484,9 +515,21 @@ class QueryKnowledgeHubTool:
             }, elapsed_ms=_init_elapsed)
             
             # Perform hybrid search (blocking: embedding API + DB queries)
-            results = await asyncio.to_thread(
-                self._perform_search_compat, query, effective_top_k, trace, request_context,
-            )
+            if effective_mode == "page":
+                results = await asyncio.to_thread(
+                    self._page_retriever.retrieve,
+                    query,
+                    top_k=effective_top_k,
+                    request_context=request_context,
+                )
+            else:
+                results = await asyncio.to_thread(
+                    self._perform_search_compat,
+                    query,
+                    effective_top_k,
+                    trace,
+                    request_context,
+                )
             if acl_enabled:
                 acl_result = ACLFilter(ACLPolicy(enabled=True)).filter_results(
                     results,
@@ -496,7 +539,7 @@ class QueryKnowledgeHubTool:
                 results = acl_result.results
             
             # Apply reranking if enabled (may call LLM API)
-            if self.config.enable_rerank and results:
+            if effective_mode != "page" and self.config.enable_rerank and results:
                 results = await asyncio.to_thread(
                     self._apply_rerank, query, results, effective_top_k, trace,
                 )
@@ -522,6 +565,7 @@ class QueryKnowledgeHubTool:
                     include_sources=include_sources,
                     include_citations=include_citations,
                     trace=trace,
+                    response_mode=effective_mode,
                 )
             response.metadata["cache_hit"] = False
             
@@ -785,6 +829,7 @@ class QueryKnowledgeHubTool:
         include_sources: bool,
         include_citations: bool,
         trace: Optional[Any],
+        response_mode: str = "contexts",
     ) -> MCPToolResponse:
         answer_settings = self._answer_generation_settings()
         status = assess_retrieval_status(
@@ -802,7 +847,7 @@ class QueryKnowledgeHubTool:
             response.citations = []
 
         response.metadata.update({
-            "mode": "contexts",
+            "mode": response_mode,
             "query": query,
             "collection": collection,
             "retrieval_status": status.value,
@@ -813,10 +858,26 @@ class QueryKnowledgeHubTool:
             ],
             "sources": self._source_dicts(contexts) if include_sources else [],
         })
+        from src.core.response.video_segment_assembler import VideoSegmentAssembler
+
+        video_segments = VideoSegmentAssembler().assemble(results)
+        if video_segments:
+            response.metadata["video_segments"] = [
+                {
+                    "video_source": segment.video_source,
+                    "start_ms": segment.start_ms,
+                    "end_ms": segment.end_ms,
+                    "evidence_ids": [
+                        item.chunk_id for item in segment.evidence
+                    ],
+                    "representative_image": segment.representative_image,
+                }
+                for segment in video_segments
+            ]
 
         self._record_mode_trace(
             trace,
-            mode="contexts",
+            mode=response_mode,
             retrieval_status=status.value,
             returned_context_count=len(contexts),
         )
@@ -1253,7 +1314,7 @@ class QueryKnowledgeHubTool:
 
     @staticmethod
     def _normalize_mode(mode: str) -> str:
-        return mode if mode in {"contexts", "answer"} else "contexts"
+        return mode if mode in {"contexts", "answer", "page"} else "contexts"
 
     @staticmethod
     def _normalize_answer_style(answer_style: str) -> str:

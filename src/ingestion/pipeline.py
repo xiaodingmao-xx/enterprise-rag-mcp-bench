@@ -47,6 +47,8 @@ from src.ingestion.transform.chunk_refiner import ChunkRefiner
 from src.ingestion.transform.metadata_enricher import MetadataEnricher
 from src.ingestion.transform.image_captioner import ImageCaptioner
 from src.ingestion.transform.image_embedder import ImageEmbedder
+from src.ingestion.transform.page_embedder import PageEmbedder
+from src.ingestion.transform.video_metadata import annotate_video_chunks
 from src.ingestion.embedding.dense_encoder import DenseEncoder
 from src.ingestion.embedding.sparse_encoder import SparseEncoder
 from src.ingestion.embedding.batch_processor import BatchProcessor, BatchResult
@@ -273,6 +275,10 @@ class IngestionPipeline:
             settings,
             collection=collection,
             image_storage=self.image_storage,
+        )
+        self.page_embedder = PageEmbedder.from_settings(
+            settings,
+            collection=collection,
         )
         self.audit_log_store = SQLiteAuditLogStore("./data/db/ingestion_audit.db")
         self.document_version_store = SQLiteDocumentVersionStore(
@@ -735,6 +741,7 @@ class IngestionPipeline:
             
             _t0 = time.perf_counter()
             chunks = self.chunker.split_document(document)
+            annotate_video_chunks(document, chunks)
             _elapsed = (time.perf_counter() - _t0) * 1000.0
 
             for chunk in chunks:
@@ -795,6 +802,7 @@ class IngestionPipeline:
             # 4c: Image Captioning
             logger.info("  4c. Image Captioning...")
             chunks = self.image_captioner.transform(chunks, trace)
+            annotate_video_chunks(document, chunks)
             captioned = sum(1 for c in chunks if c.metadata.get("image_captions"))
             logger.info(f"      Chunks with captions: {captioned}")
 
@@ -1048,6 +1056,21 @@ class IngestionPipeline:
                     vision_summary.indexed,
                     vision_summary.failed,
                 )
+
+            page_summary = None
+            page_embedder = getattr(self, "page_embedder", None)
+            if page_embedder is not None and file_path.suffix.lower() == ".pdf":
+                page_summary = page_embedder.embed_pdf(
+                    pdf_path=str(file_path),
+                    doc_hash=file_hash,
+                    source_path=str(file_path),
+                    tenant_id=str(request_context.tenant_id or ""),
+                    acl_metadata=acl_metadata,
+                )
+                logger.info(
+                    "      Stored %s visual page vectors",
+                    page_summary.indexed,
+                )
             
             stages["storage"] = {
                 "vector_count": len(vector_ids),
@@ -1055,6 +1078,8 @@ class IngestionPipeline:
                 "images_indexed": len(images),
                 "vision_vectors": vision_summary.indexed if vision_summary else 0,
                 "vision_embedding_failures": vision_summary.failed if vision_summary else 0,
+                "page_vectors": page_summary.indexed if page_summary else 0,
+                "page_embedding_failures": page_summary.failed if page_summary else 0,
                 "deleted_stale_vectors": deleted_vector_count,
             }
             _elapsed_storage = (time.perf_counter() - _t0_storage) * 1000.0

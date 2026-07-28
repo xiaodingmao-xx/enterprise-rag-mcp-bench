@@ -188,3 +188,52 @@ def test_single_image_failure_is_skipped_and_counted_in_trace(
         "indexed": 1,
         "failed": 1,
     }
+
+
+def test_video_frame_metadata_is_preserved_in_vision_index(tmp_path: Path) -> None:
+    frame = tmp_path / "frame.png"
+    frame.write_bytes(b"frame")
+    store = RecordingStore()
+    embedder = ImageEmbedder(
+        collection="videos",
+        image_storage=FakeImageStorage(
+            [{"image_id": "frame-1", "file_path": str(frame), "page_num": 0}]
+        ),
+        embedding=FakeVisionEmbedding(),
+        vector_store=store,
+    )
+    chunks = [
+        Chunk(
+            id="chunk",
+            text="[IMAGE: frame-1]",
+            metadata={
+                "source_path": "demo.mp4",
+                "image_ids": ["frame-1"],
+                "images": [
+                    {
+                        "id": "frame-1",
+                        "video_source": "demo.mp4",
+                        "timestamp_ms": 5000,
+                        "start_ms": 5000,
+                        "end_ms": 5000,
+                        "shot_id": 1,
+                        "modality": "video_frame",
+                    }
+                ],
+            },
+        )
+    ]
+
+    embedder.embed_registered_images(
+        doc_hash="video-hash",
+        chunks=chunks,
+        chunk_ids=["vector-chunk"],
+        source_path="demo.mp4",
+        tenant_id="tenant-a",
+    )
+
+    metadata = store.records[0]["metadata"]
+    assert metadata["video_source"] == "demo.mp4"
+    assert metadata["timestamp_ms"] == 5000
+    assert metadata["shot_id"] == 1
+    assert metadata["modality"] == "video_frame"

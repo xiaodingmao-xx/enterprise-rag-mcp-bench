@@ -110,7 +110,7 @@ def _tool(monkeypatch, results, answer_generator=None, min_score: float = 0.2):
 def test_schema_contains_mode_answer_style_and_language() -> None:
     props = TOOL_INPUT_SCHEMA["properties"]
 
-    assert props["mode"]["enum"] == ["contexts", "answer"]
+    assert props["mode"]["enum"] == ["contexts", "answer", "page"]
     assert "answer_style" in props
     assert "language" in props
     assert "include_sources" in props

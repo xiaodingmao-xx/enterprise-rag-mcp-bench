@@ -123,6 +123,17 @@ class ImageEmbedder:
 
             association = associations.get(image_id, {})
             caption = str(association.get("caption") or "")
+            video_fields = {
+                key: association[key]
+                for key in (
+                    "video_source",
+                    "timestamp_ms",
+                    "start_ms",
+                    "end_ms",
+                    "shot_id",
+                )
+                if key in association
+            }
             records.append(
                 {
                     "id": image_id,
@@ -134,8 +145,9 @@ class ImageEmbedder:
                         "chunk_id": str(association.get("chunk_id") or ""),
                         "tenant_id": tenant_id,
                         **acl_fields,
+                        **video_fields,
                         "caption": caption,
-                        "modality": "image",
+                        "modality": str(association.get("modality") or "image"),
                         "model": result.model,
                         "text": caption or image_id,
                     },
@@ -177,12 +189,30 @@ class ImageEmbedder:
                 for item in chunk.metadata.get("image_captions", [])
                 if isinstance(item, dict) and item.get("id")
             }
+            images = {
+                str(item.get("id")): item
+                for item in chunk.metadata.get("images", [])
+                if isinstance(item, dict) and item.get("id")
+            }
             for image_id in referenced_ids:
+                image_metadata = images.get(image_id, {})
                 associations.setdefault(
                     image_id,
                     {
                         "chunk_id": str(vector_id),
                         "caption": captions.get(image_id, ""),
+                        **{
+                            key: image_metadata[key]
+                            for key in (
+                                "video_source",
+                                "timestamp_ms",
+                                "start_ms",
+                                "end_ms",
+                                "shot_id",
+                                "modality",
+                            )
+                            if key in image_metadata
+                        },
                     },
                 )
         return associations

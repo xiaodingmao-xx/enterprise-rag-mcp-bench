@@ -46,6 +46,31 @@ vision_embedding:
   api_key: "${DASHSCOPE_API_KEY:-}"
   device: "cpu"
 
+# Optional OCR-free page retrieval. ColPali page vectors are multi-vector:
+# roughly 768-1030 patches x 128 dimensions, or about 0.4-0.6 MiB per page
+# before storage overhead. Keep disabled unless the page index is needed.
+page_retrieval:
+  enabled: false
+  provider: "colpali"
+  model: "vidore/colqwen2.5-v0.2"
+  device: "cpu"
+  dpi: 150
+  batch_size: 1
+  top_k: 5
+  max_pages: 1000
+  storage_path: "./data/db/lancedb"
+  page_image_dir: "./data/db/page_images"
+
+# Video stays opt-in because ffmpeg and faster-whisper are optional runtimes.
+video_ingestion:
+  enabled: false
+  frame_interval_seconds: 10
+  asr_model: "small"
+  device: "cpu"
+  compute_type: "int8"
+  max_duration_minutes: 60
+  output_dir: "./data/db/video_frames"
+
 vision_llm:
   enabled: false
   provider: "openai"  # Options: openai, azure, ollama

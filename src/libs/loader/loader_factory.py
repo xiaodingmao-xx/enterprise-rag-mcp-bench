@@ -12,6 +12,7 @@ from src.libs.loader.html_loader import HtmlLoader
 from src.libs.loader.markdown_loader import MarkdownLoader
 from src.libs.loader.pdf_loader import PdfLoader
 from src.libs.loader.text_loader import TextLoader
+from src.libs.loader.video_loader import VideoLoader
 
 
 DEFAULT_SUPPORTED_EXTENSIONS = (
@@ -24,6 +25,10 @@ DEFAULT_SUPPORTED_EXTENSIONS = (
     ".py",
     ".js",
     ".java",
+    ".mp4",
+    ".mkv",
+    ".mov",
+    ".webm",
 )
 
 
@@ -44,6 +49,10 @@ class LoaderFactory:
         ".py": CodeLoader,
         ".js": CodeLoader,
         ".java": CodeLoader,
+        ".mp4": VideoLoader,
+        ".mkv": VideoLoader,
+        ".mov": VideoLoader,
+        ".webm": VideoLoader,
     }
 
     @classmethod
@@ -83,6 +92,9 @@ class LoaderFactory:
         if loader_cls is PdfLoader:
             kwargs.setdefault("settings", settings)
             return loader_cls(**kwargs)
+        if loader_cls is VideoLoader:
+            output_dir = kwargs.get("image_storage_dir")
+            return loader_cls(settings=settings, output_dir=output_dir)
         return loader_cls()
 
     @classmethod
@@ -118,7 +130,22 @@ class LoaderFactory:
             configured if configured is not None else DEFAULT_SUPPORTED_EXTENSIONS
         )
         known = set(cls._loader_by_extension)
-        return [extension for extension in extensions if extension in known]
+        enabled_video = bool(
+            getattr(getattr(settings, "video_ingestion", None), "enabled", False)
+        )
+        if enabled_video:
+            extensions = list(extensions) + sorted(VideoLoader.SUPPORTED_EXTENSIONS)
+        else:
+            extensions = [
+                extension
+                for extension in extensions
+                if extension not in VideoLoader.SUPPORTED_EXTENSIONS
+            ]
+        return [
+            extension
+            for extension in _normalise_extensions(extensions)
+            if extension in known
+        ]
 
 
 def _normalise_extensions(extensions: Iterable[str]) -> list[str]:

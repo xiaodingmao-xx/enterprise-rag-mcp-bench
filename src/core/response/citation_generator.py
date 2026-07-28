@@ -114,7 +114,11 @@ class CitationGenerator:
         source = metadata.get("source_path", "unknown")
         
         # Extract page number (may be int or string)
-        page = metadata.get("page") or metadata.get("page_num")
+        page = (
+            metadata.get("page")
+            or metadata.get("page_number")
+            or metadata.get("page_num")
+        )
         if page is not None:
             try:
                 page = int(page)

@@ -131,6 +131,17 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Print and save a Markdown summary table next to the JSON file.",
     )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=3,
+        help="Evaluate only the first N cases (default: 3 smoke cases).",
+    )
+    parser.add_argument(
+        "--allow-large-run",
+        action="store_true",
+        help="Explicitly allow more than 3 cases.",
+    )
     return parser.parse_args()
 
 
@@ -481,13 +492,20 @@ def run_mmdocrag_eval(args: argparse.Namespace) -> tuple[dict[str, Any], Path, P
         raise ValueError("--top-k must be greater than 0")
     if args.candidate_k < 0:
         raise ValueError("--candidate-k must be greater than or equal to 0")
+    limit = int(getattr(args, "limit", 3))
+    if limit <= 0:
+        raise ValueError("--limit must be greater than 0")
+    if limit > 3 and not bool(getattr(args, "allow_large_run", False)):
+        raise ValueError(
+            "--limit is capped at 3; pass --allow-large-run explicitly"
+        )
 
     config_path = _resolve_path(args.config)
     dataset_path = _resolve_path(args.dataset)
     output_dir = _resolve_path(args.output_dir)
 
     settings = load_settings(config_path)
-    test_cases = load_mmdocrag_test_set(dataset_path)
+    test_cases = load_mmdocrag_test_set(dataset_path)[:limit]
     components = _build_components(settings, args.collection)
     judge = _create_judge(settings, args.enable_llm_judge)
 
