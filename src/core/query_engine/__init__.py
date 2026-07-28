@@ -44,6 +44,7 @@ from src.core.query_engine.query_rewriter import (
 )
 from src.core.query_engine.score_booster import ScoreBooster
 from src.core.query_engine.tokenizer import DomainTokenizer
+from src.core.query_engine.vision_retriever import VisionRetriever
 
 __all__ = [
     "QueryProcessor",
@@ -69,4 +70,5 @@ __all__ = [
     "RuleBasedQueryRewriter",
     "ScoreBooster",
     "DomainTokenizer",
+    "VisionRetriever",
 ]

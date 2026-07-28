@@ -167,3 +167,45 @@ def test_production_local_dev_auth_is_rejected_at_startup() -> None:
     settings.api.environment = "production"
     with pytest.raises(ValueError):
         create_app(settings, services=_Services())
+
+
+def test_mcp_json_rpc_initialize_returns_protocol_capabilities() -> None:
+    app = create_app(_settings(), services=_Services())
+    client = TestClient(app)
+
+    response = client.post(
+        "/v1/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1.0"},
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert result["protocolVersion"] == "2025-06-18"
+    assert result["serverInfo"]["name"] == "modular-rag-mcp-server-http"
+    assert "tools" in result["capabilities"]
+
+
+@pytest.mark.parametrize("top_k", [-5, 0, 21, "5", True])
+def test_mcp_tool_schema_rejects_invalid_top_k_types_and_ranges(top_k) -> None:
+    app = create_app(_settings(), services=_Services())
+    client = TestClient(app)
+
+    response = client.post(
+        "/v1/mcp/tools/call",
+        json={
+            "name": "query_knowledge_hub",
+            "arguments": {"query": "hello", "top_k": top_k},
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "MCP_SCHEMA_MISMATCH"

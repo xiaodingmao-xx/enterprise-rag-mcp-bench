@@ -27,6 +27,25 @@ embedding:
   base_url: "${EMBEDDING_BASE_URL:-https://api.openai.com/v1}"
   api_key: "${EMBEDDING_API_KEY:-}"
 
+# Optional joint text-image vector space. Disabled means no model load or API call.
+# `multimodal-embedding-v1` uses fixed 1024-dimensional vectors and accepts local
+# JPG/PNG/BMP images as Base64. Set provider to `local` and model to a compatible
+# sentence-transformers model such as `jinaai/jina-clip-v2` for self-hosted inference.
+vision_embedding:
+  enabled: false
+  provider: "dashscope"  # Options: dashscope, local, none
+  model: "multimodal-embedding-v1"
+  dimensions: 1024
+  batch_size: 8
+  timeout_seconds: 30
+  max_retries: 2
+  retrieval_top_k: 20
+  retrieval_weight: 0.5
+  max_image_bytes: 3145728  # multimodal-embedding-v1 limit: 3 MiB per image
+  base_url: "${VISION_EMBEDDING_BASE_URL:-https://dashscope.aliyuncs.com/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding}"
+  api_key: "${DASHSCOPE_API_KEY:-}"
+  device: "cpu"
+
 vision_llm:
   enabled: false
   provider: "openai"  # Options: openai, azure, ollama

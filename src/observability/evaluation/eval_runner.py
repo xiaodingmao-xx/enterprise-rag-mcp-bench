@@ -32,12 +32,16 @@ class GoldenTestCase:
         query: The test query string.
         expected_chunk_ids: Ground-truth chunk IDs for IR metrics.
         expected_sources: Ground-truth source file names (optional).
+        expected_image_ids: Stable IDs for image-grounded retrieval evaluation.
+        expected_image_sources: Source paths for image-grounded retrieval evaluation.
         reference_answer: Reference answer text for LLM-as-Judge (optional).
     """
 
     query: str
     expected_chunk_ids: List[str] = field(default_factory=list)
     expected_sources: List[str] = field(default_factory=list)
+    expected_image_ids: List[str] = field(default_factory=list)
+    expected_image_sources: List[str] = field(default_factory=list)
     reference_answer: Optional[str] = None
 
     @classmethod
@@ -46,6 +50,8 @@ class GoldenTestCase:
             query=data["query"],
             expected_chunk_ids=data.get("expected_chunk_ids", []),
             expected_sources=data.get("expected_sources", []),
+            expected_image_ids=data.get("expected_image_ids", []),
+            expected_image_sources=data.get("expected_image_sources", []),
             reference_answer=data.get("reference_answer"),
         )
 

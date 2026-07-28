@@ -32,7 +32,12 @@ def cases(golden: dict) -> list[GoldenTestCase]:
 def test_every_case_has_ground_truth(cases: list[GoldenTestCase]) -> None:
     """The regression this file exists for."""
     ungrounded = [
-        case.query for case in cases if not case.expected_chunk_ids and not case.expected_sources
+        case.query
+        for case in cases
+        if not case.expected_chunk_ids
+        and not case.expected_sources
+        and not case.expected_image_ids
+        and not case.expected_image_sources
     ]
     assert ungrounded == [], f"cases with no ground truth: {ungrounded}"
 
@@ -64,6 +69,11 @@ def test_expected_sources_resolve_to_corpus_files(golden: dict, cases: list[Gold
         for source in case.expected_sources:
             assert Path(source).name.lower() in corpus, (
                 f"{case.query!r} expects {source!r}, which is not in the declared corpus"
+            )
+        for source in case.expected_image_sources:
+            assert Path(source).name.lower() in corpus, (
+                f"{case.query!r} expects image {source!r}, "
+                "which is not in the declared corpus"
             )
 
 

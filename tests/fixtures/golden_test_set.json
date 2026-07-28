@@ -8,7 +8,15 @@
       "DEV_SPEC.md",
       "docs/MCP_CLIENT_SETUP.md",
       "docs/QUERY_KNOWLEDGE_HUB_MODES.md",
-      "docs/ENTERPRISE_RAG_BENCH_EVAL.md"
+      "docs/ENTERPRISE_RAG_BENCH_EVAL.md",
+      "tests/fixtures/multimodal/multimodal_rag_pipeline.png",
+      "tests/fixtures/multimodal/retrieval_ablation_chart.png",
+      "tests/fixtures/multimodal/photosynthesis_leaf.png",
+      "tests/fixtures/multimodal/solar_system.png",
+      "tests/fixtures/multimodal/transit_map.png",
+      "tests/fixtures/multimodal/bread_recipe.png",
+      "tests/fixtures/multimodal/water_cycle.png",
+      "tests/fixtures/multimodal/fruit_sales_chart.png"
     ]
   },
   "test_cases": [
@@ -83,6 +91,36 @@
       "expected_chunk_ids": [],
       "expected_sources": ["DEV_SPEC.md", "README.md"],
       "reference_answer": "Ingestion runs as a staged pipeline: load and parse the file, check integrity, chunk, enrich metadata, embed, and write to the vector and sparse indexes."
+    },
+    {
+      "query": "Find the diagram where text, image, and video flow into one vector database.",
+      "expected_image_sources": ["tests/fixtures/multimodal/multimodal_rag_pipeline.png"],
+      "reference_answer": "The multimodal RAG pipeline diagram."
+    },
+    {
+      "query": "Which image shows three colored embedding branches converging before retrieval?",
+      "expected_image_sources": ["tests/fixtures/multimodal/multimodal_rag_pipeline.png"],
+      "reference_answer": "The multimodal RAG pipeline diagram."
+    },
+    {
+      "query": "检索包含文档、风景图片和视频画面三种输入的架构图。",
+      "expected_image_sources": ["tests/fixtures/multimodal/multimodal_rag_pipeline.png"],
+      "reference_answer": "多模态 RAG 管线图。"
+    },
+    {
+      "query": "Find the bar chart comparing Caption Only with Dual Path.",
+      "expected_image_sources": ["tests/fixtures/multimodal/retrieval_ablation_chart.png"],
+      "reference_answer": "The multimodal retrieval ablation chart."
+    },
+    {
+      "query": "Which image shows violet bars outperforming blue bars on Recall@5 and nDCG@5?",
+      "expected_image_sources": ["tests/fixtures/multimodal/retrieval_ablation_chart.png"],
+      "reference_answer": "The multimodal retrieval ablation chart."
+    },
+    {
+      "query": "检索带有放大镜、Recall@5 和 nDCG@5 两组柱子的评估图。",
+      "expected_image_sources": ["tests/fixtures/multimodal/retrieval_ablation_chart.png"],
+      "reference_answer": "多模态检索消融对比图。"
     }
   ]
 }

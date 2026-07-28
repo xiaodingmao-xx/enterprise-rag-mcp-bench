@@ -1,0 +1,42 @@
+{
+  "description": "Image-anchored Phase 1 ablation set. Seed it with scripts/prepare_multimodal_eval.py.",
+  "version": "1.0",
+  "corpus": {
+    "files": [
+      "tests/fixtures/multimodal/multimodal_rag_pipeline.png",
+      "tests/fixtures/multimodal/retrieval_ablation_chart.png",
+      "tests/fixtures/multimodal/photosynthesis_leaf.png",
+      "tests/fixtures/multimodal/solar_system.png",
+      "tests/fixtures/multimodal/transit_map.png",
+      "tests/fixtures/multimodal/bread_recipe.png",
+      "tests/fixtures/multimodal/water_cycle.png",
+      "tests/fixtures/multimodal/fruit_sales_chart.png"
+    ]
+  },
+  "test_cases": [
+    {
+      "query": "Find the diagram where text, image, and video flow into one vector database.",
+      "expected_image_sources": ["tests/fixtures/multimodal/multimodal_rag_pipeline.png"]
+    },
+    {
+      "query": "Which image shows three colored embedding branches converging before retrieval?",
+      "expected_image_sources": ["tests/fixtures/multimodal/multimodal_rag_pipeline.png"]
+    },
+    {
+      "query": "检索包含文档、风景图片和视频画面三种输入的架构图。",
+      "expected_image_sources": ["tests/fixtures/multimodal/multimodal_rag_pipeline.png"]
+    },
+    {
+      "query": "Find the bar chart comparing Caption Only with Dual Path.",
+      "expected_image_sources": ["tests/fixtures/multimodal/retrieval_ablation_chart.png"]
+    },
+    {
+      "query": "Which image shows violet bars outperforming blue bars on Recall@5 and nDCG@5?",
+      "expected_image_sources": ["tests/fixtures/multimodal/retrieval_ablation_chart.png"]
+    },
+    {
+      "query": "检索带有放大镜、Recall@5 和 nDCG@5 两组柱子的评估图。",
+      "expected_image_sources": ["tests/fixtures/multimodal/retrieval_ablation_chart.png"]
+    }
+  ]
+}

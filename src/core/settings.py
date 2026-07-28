@@ -207,6 +207,28 @@ class EmbeddingSettings:
 
 
 @dataclass(frozen=True)
+class VisionEmbeddingSettings:
+    """Joint text-image embedding configuration."""
+
+    enabled: bool = False
+    provider: str = "none"
+    model: str = "multimodal-embedding-v1"
+    dimensions: int = 1024
+    batch_size: int = 8
+    timeout_seconds: float = 30.0
+    max_retries: int = 2
+    retrieval_top_k: int = 20
+    retrieval_weight: float = 0.5
+    max_image_bytes: int = 3 * 1024 * 1024
+    base_url: str = (
+        "https://dashscope.aliyuncs.com/api/v1/services/embeddings/"
+        "multimodal-embedding/multimodal-embedding"
+    )
+    api_key: Optional[str] = None
+    device: str = "cpu"
+
+
+@dataclass(frozen=True)
 class VectorStoreSettings:
     provider: str
     persist_directory: str
@@ -558,6 +580,9 @@ class Settings:
     security: SecuritySettings = field(default_factory=SecuritySettings)
     ingestion: Optional[IngestionSettings] = None
     vision_llm: Optional[VisionLLMSettings] = None
+    vision_embedding: VisionEmbeddingSettings = field(
+        default_factory=VisionEmbeddingSettings
+    )
     performance: PerformanceSettings = field(default_factory=PerformanceSettings)
     response: ResponseSettings = field(default_factory=ResponseSettings)
     api: APISettings = field(default_factory=APISettings)
@@ -574,6 +599,7 @@ class Settings:
         rerank = _require_mapping(data, "rerank", "settings")
         evaluation = _require_mapping(data, "evaluation", "settings")
         observability = _require_mapping(data, "observability", "settings")
+        vision_embedding = _optional_mapping(data.get("vision_embedding"))
 
         ingestion_settings = None
         if "ingestion" in data:
@@ -991,6 +1017,57 @@ class Settings:
                 azure_endpoint=embedding.get("azure_endpoint"),
                 deployment_name=embedding.get("deployment_name"),
                 base_url=embedding.get("base_url"),
+            ),
+            vision_embedding=VisionEmbeddingSettings(
+                enabled=bool(vision_embedding.get("enabled", False)),
+                provider=str(vision_embedding.get("provider") or "none").lower(),
+                model=str(
+                    vision_embedding.get("model") or "multimodal-embedding-v1"
+                ),
+                dimensions=_int_or_default(
+                    vision_embedding.get("dimensions"),
+                    1024,
+                    1,
+                ),
+                batch_size=_int_or_default(
+                    vision_embedding.get("batch_size"),
+                    8,
+                    1,
+                ),
+                timeout_seconds=_float_or_default(
+                    vision_embedding.get("timeout_seconds"),
+                    30.0,
+                    0.001,
+                ),
+                max_retries=_int_or_default(
+                    vision_embedding.get("max_retries"),
+                    2,
+                    0,
+                ),
+                retrieval_top_k=_int_or_default(
+                    vision_embedding.get("retrieval_top_k"),
+                    20,
+                    1,
+                ),
+                retrieval_weight=_float_or_default(
+                    vision_embedding.get("retrieval_weight"),
+                    0.5,
+                    0.0,
+                ),
+                max_image_bytes=_int_or_default(
+                    vision_embedding.get("max_image_bytes"),
+                    3 * 1024 * 1024,
+                    1,
+                ),
+                base_url=str(
+                    vision_embedding.get("base_url")
+                    or (
+                        "https://dashscope.aliyuncs.com/api/v1/services/embeddings/"
+                        "multimodal-embedding/multimodal-embedding"
+                    )
+                ),
+                api_key=vision_embedding.get("api_key"),
+                device=str(vision_embedding.get("device") or "cpu"),
             ),
             vector_store=VectorStoreSettings(
                 provider=_require_str(vector_store, "provider", "vector_store"),

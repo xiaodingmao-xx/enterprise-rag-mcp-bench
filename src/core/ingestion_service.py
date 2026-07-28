@@ -14,6 +14,23 @@ from src.core.settings import Settings, resolve_path
 from src.security.context import RequestContext
 
 
+def resolve_uploaded_file(file_path: str, upload_dir: str | Path) -> Path:
+    """Resolve one existing file contained by the configured upload root."""
+    root = Path(upload_dir).resolve()
+    try:
+        path = Path(file_path).resolve()
+    except OSError as exc:
+        raise APIError("VALIDATION_ERROR", "The upload path is not valid") from exc
+    if not path.is_relative_to(root):
+        raise APIError(
+            "VALIDATION_ERROR",
+            "file_path must point inside the configured ingestion directory",
+        )
+    if not path.is_file():
+        raise APIError("INGESTION_FAILED", "The uploaded file was not found")
+    return path
+
+
 class IngestionService:
     def __init__(self, settings: Settings | Any = None, *, queue: Any = None) -> None:
         self.settings = settings
@@ -90,22 +107,8 @@ class IngestionService:
         """
         root = Path(
             getattr(queue, "upload_dir", None) or resolve_path("./data/uploads/ingestion")
-        ).resolve()
-        try:
-            path = Path(file_path).resolve()
-        except OSError as exc:
-            raise APIError("VALIDATION_ERROR", "The ingestion source path is not valid") from exc
-
-        if not path.is_relative_to(root):
-            # Deliberately does not reveal whether the path exists: that would
-            # turn the endpoint into a filesystem oracle.
-            raise APIError(
-                "VALIDATION_ERROR",
-                "file_path must point inside the configured ingestion directory",
-            )
-        if not path.is_file():
-            raise APIError("INGESTION_FAILED", "The ingestion source file was not found")
-        return path
+        )
+        return resolve_uploaded_file(file_path, root)
 
     async def get_job(self, job_id: str, context: RequestContext) -> dict[str, Any]:
         record = self._jobs.get(job_id)

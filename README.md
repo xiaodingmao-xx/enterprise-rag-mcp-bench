@@ -47,7 +47,7 @@
 | **Hybrid Search** | Dense (向量) + Sparse (BM25) + RRF Fusion + Rerank | 粗排召回 + 精排重排的两段式检索架构 |
 | **Retrieval Enhancements（P1）** | Filter + rewrite + domain tokenizer + score boost | ACL/租户/元数据过滤、术语保护、规则改写、可追踪加权；Qdrant/OpenSearch/PgVector 仅保留接口占位 |
 | **Trusted Answering（P1）** | Claim 抽取 + 引用验证 + 拒答 + 置信度 | 规则化 claim/citation 校验、prompt injection 与来源冲突检测、结构化拒答原因与置信度评分 |
-| **MCP Server** | 标准 MCP 协议暴露 Tools | `query_knowledge_hub`、`list_collections`、`get_document_summary` |
+| **MCP Server** | 标准 MCP 协议暴露 Tools | `query_knowledge_hub`、`search_by_image`、`list_collections`、`get_document_summary` |
 | **Production API（P1）** | REST API + MCP HTTP Gateway + 生产边界 | JWT/local-dev、RequestContext、租户/用户限流、body limit、分阶段超时、统一错误响应、health live/ready |
 | **Reliable Ingestion** | 文档版本 + 任务队列 + 审计日志 | SQLite 版本存储与 fingerprint 幂等、lease/重试/死信队列、独立 audit log |
 | **Dashboard** | Streamlit 六页面管理平台 | 系统总览 / 数据浏览 / Ingestion 管理 / 摄取追踪 / 查询追踪 / 评估面板 |
@@ -886,3 +886,6 @@ Skill 采用 **"写作原则 + 项目亮点 + 用户画像 = 定制化简历"** 
 - 📖 **八股整理**：大模型 / RAG / NLP 相关高频面试题
 
 > 👉 **请关注小红书：[不转到大模型不改名](https://www.xiaohongshu.com) 获取以上所有资源。**
+多模态 Phase 1 额外提供图文联合嵌入、独立视觉索引、三路 RRF 和
+`search_by_image`。该能力默认关闭，开启方式、安全边界与图片锚定评估见
+[多模态 RAG 使用说明](docs/MULTIMODAL_RAG.md)。

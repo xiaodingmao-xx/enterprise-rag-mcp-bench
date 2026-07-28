@@ -298,6 +298,7 @@ def _try_create_hybrid_search(settings: Any, collection: str = "default") -> Any
             query_processor=query_processor,
             dense_retriever=dense_retriever,
             sparse_retriever=sparse_retriever,
+            collection=collection,
         )
     except Exception as exc:
         logger.warning("Could not create HybridSearch: %s", exc)

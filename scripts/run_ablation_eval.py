@@ -16,11 +16,11 @@ import argparse
 import json
 import sys
 import time
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, Sequence
-
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -35,16 +35,19 @@ from src.core.query_engine.hybrid_search import create_hybrid_search  # noqa: E4
 from src.core.query_engine.query_processor import QueryProcessor, QueryProcessorConfig  # noqa: E402
 from src.core.query_engine.query_rewriter import RuleBasedQueryRewriter  # noqa: E402
 from src.core.query_engine.reranker import create_core_reranker  # noqa: E402
-from src.core.query_engine.score_booster import ScoreBooster, ScoreBoostConfig  # noqa: E402
+from src.core.query_engine.score_booster import ScoreBoostConfig, ScoreBooster  # noqa: E402
 from src.core.query_engine.sparse_retriever import create_sparse_retriever  # noqa: E402
 from src.core.settings import load_settings  # noqa: E402
 from src.libs.embedding.embedding_factory import EmbeddingFactory  # noqa: E402
 from src.libs.vector_store.vector_store_factory import VectorStoreFactory  # noqa: E402
 from src.observability.evaluation.eval_runner import GoldenTestCase, load_test_set  # noqa: E402
 from src.observability.evaluation.ir_metrics import evaluate_ranking_at_k  # noqa: E402
+from src.observability.evaluation.multimodal_metrics import (  # noqa: E402
+    image_evidence_recall_at_k,
+)
 
-
-MODES = ("dense", "bm25", "hybrid", "hybrid_rerank")
+DEFAULT_MODES = ("dense", "bm25", "hybrid", "hybrid_rerank")
+MODES = DEFAULT_MODES + ("caption_only", "dual_path")
 
 
 def parse_args() -> argparse.Namespace:
@@ -69,6 +72,12 @@ def parse_args() -> argparse.Namespace:
         help="Collection name to evaluate.",
     )
     parser.add_argument(
+        "--vision-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override vision retrieval for multimodal ablation modes.",
+    )
+    parser.add_argument(
         "--top-k",
         type=int,
         default=10,
@@ -85,6 +94,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fusion-top-k", type=int, default=0, help="Override hybrid fusion K.")
     parser.add_argument("--rrf-k", type=int, default=0, help="Override RRF smoothing K.")
     parser.add_argument(
+        "--vision-weight",
+        type=float,
+        default=0.0,
+        help="Override the visual ranking weight in weighted RRF.",
+    )
+    parser.add_argument(
         "--query-rewrite-enabled",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -100,7 +115,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--modes",
         nargs="+",
-        choices=MODES,
         help="Modes to run. Defaults to all modes.",
     )
     parser.add_argument(
@@ -133,14 +147,17 @@ def _resolve_path(path: str | Path) -> Path:
 def _select_modes(args: argparse.Namespace) -> list[str]:
     modes: list[str] = []
     if args.modes:
-        modes.extend(args.modes)
+        for value in args.modes:
+            modes.extend(item.strip() for item in value.split(",") if item.strip())
     if args.mode_repeats:
         modes.extend(args.mode_repeats)
     if not modes:
-        modes = list(MODES)
+        modes = list(DEFAULT_MODES)
 
     deduped: list[str] = []
     for mode in modes:
+        if mode not in MODES:
+            raise ValueError(f"Unsupported ablation mode: {mode}")
         if mode not in deduped:
             deduped.append(mode)
     return deduped
@@ -183,6 +200,7 @@ def _build_components(settings: Any, collection: str, options: dict[str, Any] | 
         query_processor=query_processor,
         dense_retriever=dense_retriever,
         sparse_retriever=sparse_retriever,
+        collection=collection,
     )
 
     if options.get("dense_top_k"):
@@ -193,6 +211,8 @@ def _build_components(settings: Any, collection: str, options: dict[str, Any] | 
         hybrid_search.config.fusion_top_k = int(options["fusion_top_k"])
     if options.get("rrf_k") and hybrid_search.fusion is not None:
         hybrid_search.fusion.k = int(options["rrf_k"])
+    if options.get("vision_weight"):
+        hybrid_search.config.vision_weight = float(options["vision_weight"])
     if options.get("query_rewrite_enabled") is True:
         hybrid_search.query_rewriter = RuleBasedQueryRewriter()
     if any(options.get(key) is not None for key in ("title_boost", "heading_boost", "tag_boost", "exact_phrase_boost")):
@@ -249,6 +269,17 @@ def _run_retrieval(
 
     if mode == "hybrid":
         results = components["hybrid_search"].search(query=query, top_k=fusion_top_k)
+        results = results if isinstance(results, list) else results.results
+        components["_last_candidate_count"] = len(results)
+        return results
+
+    if mode in {"caption_only", "dual_path"}:
+        original_enable_vision = components["hybrid_search"].config.enable_vision
+        components["hybrid_search"].config.enable_vision = mode == "dual_path"
+        try:
+            results = components["hybrid_search"].search(query=query, top_k=fusion_top_k)
+        finally:
+            components["hybrid_search"].config.enable_vision = original_enable_vision
         results = results if isinstance(results, list) else results.results
         components["_last_candidate_count"] = len(results)
         return results
@@ -334,7 +365,44 @@ def _relevance_labels(test_case: GoldenTestCase) -> tuple[str, list[str]]:
             return "source", [_basename(item) for item in test_case.expected_sources]
         return "source", [_normalise_path(item) for item in test_case.expected_sources]
 
+    if test_case.expected_image_ids:
+        return "image_id", [
+            _normalise_path(item) for item in test_case.expected_image_ids
+        ]
+
+    if test_case.expected_image_sources:
+        if _expected_sources_use_basename(test_case.expected_image_sources):
+            return "image_source", [
+                _basename(item) for item in test_case.expected_image_sources
+            ]
+        return "image_source", [
+            _normalise_path(item) for item in test_case.expected_image_sources
+        ]
+
     return "none", []
+
+
+def _image_labels(
+    results: Sequence[Any],
+    relevance_type: str,
+    expected_sources: Sequence[str],
+) -> list[str]:
+    labels: list[str] = []
+    use_basename = _expected_sources_use_basename(expected_sources)
+    for result in results:
+        metadata = _result_metadata(result)
+        if relevance_type == "image_id":
+            labels.append(_normalise_path(str(metadata.get("image_id", ""))))
+            continue
+        source = (
+            metadata.get("image_source_path")
+            or metadata.get("image_path")
+            or metadata.get("file_path")
+            or metadata.get("source_path")
+            or ""
+        )
+        labels.append(_basename(str(source)) if use_basename else _normalise_path(str(source)))
+    return labels
 
 
 def _serialise_result(result: Any) -> dict[str, Any]:
@@ -441,14 +509,29 @@ def _evaluate_mode(
             retrieved_results,
             test_case.expected_sources,
         )
-        retrieved_labels = (
-            retrieved_ids if relevance_type == "chunk_id" else retrieved_sources
-        )
+        if relevance_type == "chunk_id":
+            retrieved_labels = retrieved_ids
+        elif relevance_type == "source":
+            retrieved_labels = retrieved_sources
+        else:
+            retrieved_labels = _image_labels(
+                retrieved_results,
+                relevance_type,
+                test_case.expected_image_sources,
+            )
         metrics = (
             {}
             if skipped
             else evaluate_ranking_at_k(retrieved_labels, relevant_labels, top_k)
         )
+        image_recall = image_evidence_recall_at_k(
+            retrieved_results,
+            test_case.expected_image_ids,
+            test_case.expected_image_sources,
+            top_k,
+        )
+        if image_recall is not None:
+            metrics[f"image_evidence_recall@{top_k}"] = image_recall
 
         latency_ms = (time.perf_counter() - query_t0) * 1000.0
         candidate_count = int(components.get("_last_candidate_count", len(retrieved_results)))
@@ -545,7 +628,7 @@ def run_ablation_eval(args: argparse.Namespace) -> tuple[dict[str, Any], Path, P
         raise ValueError("--top-k must be greater than 0")
     if args.candidate_k < 0:
         raise ValueError("--candidate-k must be greater than or equal to 0")
-    for name in ("dense_top_k", "sparse_top_k", "fusion_top_k", "rrf_k"):
+    for name in ("dense_top_k", "sparse_top_k", "fusion_top_k", "rrf_k", "vision_weight"):
         if getattr(args, name, 0) < 0:
             raise ValueError(f"--{name.replace('_', '-')} must be greater than or equal to 0")
 
@@ -554,6 +637,20 @@ def run_ablation_eval(args: argparse.Namespace) -> tuple[dict[str, Any], Path, P
     output_dir = _resolve_path(args.output_dir)
 
     settings = load_settings(config_path)
+    if args.vision_enabled is not None:
+        current_provider = str(settings.vision_embedding.provider)
+        settings = replace(
+            settings,
+            vision_embedding=replace(
+                settings.vision_embedding,
+                enabled=bool(args.vision_enabled),
+                provider=(
+                    "dashscope"
+                    if args.vision_enabled and current_provider == "none"
+                    else current_provider
+                ),
+            ),
+        )
     test_cases = load_test_set(dataset_path)
     modes = _select_modes(args)
     tokenizer_config: dict[str, Any] = {}
@@ -567,6 +664,7 @@ def run_ablation_eval(args: argparse.Namespace) -> tuple[dict[str, Any], Path, P
         key: getattr(args, key, default)
         for key, default in (
             ("dense_top_k", 0), ("sparse_top_k", 0), ("fusion_top_k", 0), ("rrf_k", 0),
+            ("vision_weight", 0.0),
             ("query_rewrite_enabled", None), ("vector_backend", ""),
             ("title_boost", None), ("heading_boost", None), ("tag_boost", None),
             ("exact_phrase_boost", None), ("llm_cost_per_1k_tokens", 0.0),

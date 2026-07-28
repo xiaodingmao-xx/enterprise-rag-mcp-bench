@@ -329,6 +329,7 @@ class QueryKnowledgeHubTool:
             query_processor=query_processor,
             dense_retriever=dense_retriever,
             sparse_retriever=sparse_retriever,
+            collection=collection,
         )
         
         self._current_collection = collection

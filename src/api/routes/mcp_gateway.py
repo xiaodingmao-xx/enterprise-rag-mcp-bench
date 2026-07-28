@@ -83,6 +83,27 @@ class HTTPMCPGateway:
                                 "required": ["doc_id"],
                             },
                         ),
+                        "search_by_image": SimpleNamespace(
+                            name="search_by_image",
+                            description="Search a collection using an uploaded or Base64 image.",
+                            input_schema={
+                                "type": "object",
+                                "properties": {
+                                    "image": {"type": "string"},
+                                    "top_k": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "maximum": 20,
+                                    },
+                                    "collection": {"type": "string"},
+                                    "mode": {
+                                        "type": "string",
+                                        "enum": ["images", "text", "multimodal"],
+                                    },
+                                },
+                                "required": ["image"],
+                            },
+                        ),
                     }
                 )
         return self._protocol_handler
@@ -108,6 +129,37 @@ class HTTPMCPGateway:
         unknown = [field for field in arguments if field not in properties]
         if missing or unknown:
             raise APIError("MCP_SCHEMA_MISMATCH", "MCP tool arguments do not match the tool schema")
+        for field_name, value in arguments.items():
+            field_schema = properties.get(field_name, {})
+            expected_type = field_schema.get("type")
+            valid_type = {
+                "string": lambda item: isinstance(item, str),
+                "integer": lambda item: isinstance(item, int) and not isinstance(item, bool),
+                "number": lambda item: isinstance(item, (int, float)) and not isinstance(item, bool),
+                "boolean": lambda item: isinstance(item, bool),
+                "object": lambda item: isinstance(item, dict),
+                "array": lambda item: isinstance(item, list),
+            }.get(expected_type, lambda _item: True)
+            if not valid_type(value):
+                raise APIError(
+                    "MCP_SCHEMA_MISMATCH",
+                    f"MCP argument '{field_name}' has the wrong type",
+                )
+            if "enum" in field_schema and value not in field_schema["enum"]:
+                raise APIError(
+                    "MCP_SCHEMA_MISMATCH",
+                    f"MCP argument '{field_name}' is not an allowed value",
+                )
+            if "minimum" in field_schema and value < field_schema["minimum"]:
+                raise APIError(
+                    "MCP_SCHEMA_MISMATCH",
+                    f"MCP argument '{field_name}' is below the minimum",
+                )
+            if "maximum" in field_schema and value > field_schema["maximum"]:
+                raise APIError(
+                    "MCP_SCHEMA_MISMATCH",
+                    f"MCP argument '{field_name}' exceeds the maximum",
+                )
 
     async def call(self, name: str, arguments: dict[str, Any], context: RequestContext) -> dict[str, Any]:
         self._validate_arguments(name, arguments)
@@ -135,6 +187,18 @@ class HTTPMCPGateway:
                 str(args.get("doc_id")),
                 context,
             )
+        elif name == "search_by_image":
+            tool_result = await self.protocol_handler.execute_tool(
+                name,
+                args,
+                context=context,
+            )
+            if hasattr(tool_result, "model_dump"):
+                return tool_result.model_dump(mode="json", by_alias=True)
+            return {
+                "content": list(getattr(tool_result, "content", [])),
+                "isError": bool(getattr(tool_result, "isError", False)),
+            }
         else:
             raise APIError("MCP_TOOL_NOT_FOUND", f"MCP tool '{name}' was not found")
         return {
@@ -194,7 +258,22 @@ async def mcp_json_rpc(
     if body.get("jsonrpc") not in {None, "2.0"} or not isinstance(method, str):
         raise APIError("MCP_SCHEMA_MISMATCH", "Invalid MCP JSON-RPC request")
     gateway = _gateway(request)
-    if method == "tools/list":
+    if method == "initialize":
+        params = body.get("params") or {}
+        if not isinstance(params, dict):
+            raise APIError("MCP_SCHEMA_MISMATCH", "MCP initialize params must be an object")
+        result = {
+            "protocolVersion": str(params.get("protocolVersion") or "2025-06-18"),
+            "capabilities": {
+                "tools": {"listChanged": False},
+                "resources": {"subscribe": False, "listChanged": False},
+            },
+            "serverInfo": {
+                "name": "modular-rag-mcp-server-http",
+                "version": "0.1.0",
+            },
+        }
+    elif method == "tools/list":
         result: Any = {"tools": gateway.tools()}
     elif method == "tools/call":
         params = body.get("params")

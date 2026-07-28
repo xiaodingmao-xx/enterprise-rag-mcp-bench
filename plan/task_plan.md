@@ -40,3 +40,26 @@
 ## 验证基线
 - 修完 P1-11 后：`.venv/Scripts/python -m pytest`（默认=unit only）应全绿
 - 每批结束跑一次单测回归
+
+## 多模态升级（2026-07-28）
+
+依据：[multimodal_upgrade_plan.md](multimodal_upgrade_plan.md)。工作树分支：
+`feat/multimodal-p1`。
+
+- [~] MM-P1.1 视觉嵌入抽象、Factory/Registry、DashScope/Local provider 与配置
+- [ ] MM-P1.2 图片向量摄取与 `{collection}__vision` 独立集合
+- [ ] MM-P1.3 视觉检索、三路 RRF 融合与 ACL
+- [ ] MM-P1.4 MCP `search_by_image` 与 HTTP gateway 校验
+- [ ] MM-P1.5 真实图片命中指标、消融评估与文档
+- [ ] MM-P2 ColPali 页面检索、LanceDB 与 ViDoRe/MMDocRAG 基准
+- [ ] MM-P3 视频关键帧、ASR 与时间戳片段回传
+
+### 执行偏差记录
+
+- `auto-coder` 约定的 `.Codex/skills/auto-coder` 同步脚本未纳入仓库，因此直接以
+  `plan/multimodal_upgrade_plan.md` 和本文件作为进度源。
+- 2026-07-28 升级前完整离线基线：1713 selected，1672 passed，1 skipped，
+  34 failed，6 errors。错误集中于工作树缺少被忽略的 `config/settings.yaml`；
+  失败集中于既有 OpenAI embedding Mock 与 `max_batch_size`、Ragas/当前
+  `langchain-community` 版本，以及 MCP 子进程漏响应。上述均发生在多模态代码改动前，
+  后续分别报告，不混入多模态实现。

@@ -46,6 +46,7 @@ from src.ingestion.chunking.document_chunker import DocumentChunker
 from src.ingestion.transform.chunk_refiner import ChunkRefiner
 from src.ingestion.transform.metadata_enricher import MetadataEnricher
 from src.ingestion.transform.image_captioner import ImageCaptioner
+from src.ingestion.transform.image_embedder import ImageEmbedder
 from src.ingestion.embedding.dense_encoder import DenseEncoder
 from src.ingestion.embedding.sparse_encoder import SparseEncoder
 from src.ingestion.embedding.batch_processor import BatchProcessor, BatchResult
@@ -267,6 +268,11 @@ class IngestionPipeline:
         self.image_storage = ImageStorage(
             db_path=str(resolve_path("data/db/image_index.db")),
             images_root=str(resolve_path("data/images"))
+        )
+        self.image_embedder = ImageEmbedder.from_settings(
+            settings,
+            collection=collection,
+            image_storage=self.image_storage,
         )
         self.audit_log_store = SQLiteAuditLogStore("./data/db/ingestion_audit.db")
         self.document_version_store = SQLiteDocumentVersionStore(
@@ -1024,11 +1030,31 @@ class IngestionPipeline:
                     "backend": "ImageStorage (JSON index)",
                     "count": len(images),
                 }, elapsed_ms=_elapsed_image)
+
+            vision_summary = None
+            image_embedder = getattr(self, "image_embedder", None)
+            if image_embedder is not None:
+                vision_summary = image_embedder.embed_registered_images(
+                    doc_hash=file_hash,
+                    chunks=chunks,
+                    chunk_ids=vector_ids,
+                    source_path=str(file_path),
+                    tenant_id=str(request_context.tenant_id or ""),
+                    acl_metadata=acl_metadata,
+                    trace=trace,
+                )
+                logger.info(
+                    "      Stored %s vision vectors (%s skipped)",
+                    vision_summary.indexed,
+                    vision_summary.failed,
+                )
             
             stages["storage"] = {
                 "vector_count": len(vector_ids),
                 "bm25_docs": len(sparse_stats),
                 "images_indexed": len(images),
+                "vision_vectors": vision_summary.indexed if vision_summary else 0,
+                "vision_embedding_failures": vision_summary.failed if vision_summary else 0,
                 "deleted_stale_vectors": deleted_vector_count,
             }
             _elapsed_storage = (time.perf_counter() - _t0_storage) * 1000.0
