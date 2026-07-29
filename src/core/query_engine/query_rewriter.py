@@ -6,7 +6,12 @@ import hashlib
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol
+
+from src.libs.llm.base_llm import Message
+
+if TYPE_CHECKING:
+    from src.libs.llm.base_llm import BaseLLM
 
 
 @dataclass
@@ -28,6 +33,33 @@ class QueryRewriteResult:
 class QueryRewriter(Protocol):
     def rewrite(self, query: str, context: QueryRewriteContext | None = None) -> QueryRewriteResult:
         ...
+
+
+def build_llm_rewrite_fn(
+    llm: BaseLLM,
+    *,
+    token_budget: int,
+) -> Callable[[str], str]:
+    """Adapt a configured LLM provider to the query rewriter callable."""
+
+    def rewrite(query: str) -> str:
+        response = llm.chat(
+            [
+                Message(
+                    role="system",
+                    content=(
+                        "Rewrite the user's search query for retrieval. "
+                        "Return only the rewritten query."
+                    ),
+                ),
+                Message(role="user", content=query),
+            ],
+            temperature=0.0,
+            max_tokens=token_budget,
+        )
+        return response.content.strip() or query
+
+    return rewrite
 
 
 class NoopQueryRewriter:

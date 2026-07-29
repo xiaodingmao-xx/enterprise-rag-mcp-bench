@@ -67,7 +67,7 @@ def test_load_settings_success(tmp_path: Path) -> None:
     assert settings.embedding.max_batch_size == 10
     assert settings.vector_store.collection_name == "knowledge_hub"
     assert settings.retrieval.rrf_k == 60
-    assert settings.retrieval.sparse_backend == "json_bm25"
+    assert settings.retrieval.sparse_backend == "sqlite_fts5"
     assert settings.retrieval.fts5.db_path == "./data/db/sparse_fts5.db"
     assert settings.rerank.provider == "none"
     assert settings.evaluation.metrics == ["hit_rate", "mrr"]

@@ -504,6 +504,12 @@ vision_llm:
 
 真实 API Key 请放在本机 `.env` 或系统环境变量中，不要写入仓库。当前默认配置里的 `llm.api_key`、`embedding.api_key`、`vision_llm.api_key` 都会从环境变量读取。
 
+如需在阿里云百炼中严格限制为“免费额度用完即停”，项目提供按能力分组的候选路由：
+只有在控制台已确认开启该开关的模型才会被调用，精确收到
+`403 AllocationQuota.FreeTierOnly` 后自动尝试下一个已确认模型，且永不回退到付费模型。
+配置、状态恢复和最多三次的小流量验证方式见
+[百炼免费额度用完即停说明](docs/BAILIAN_FREE_TIER.md)。
+
 ### 4. 启动 MCP Server
 
 开发环境中可以直接用 module 方式启动真实的 MCP stdio server：

@@ -17,31 +17,54 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
-from typing import Any, Dict, Hashable, List, Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Dict, Hashable, List, Optional
 
 from mcp import types
 
+from src.core.query_engine.query_cache import LruTtlCache
 from src.core.response.answer_generator import AnswerGenerator
-from src.core.response.citation import CitationRecord
 from src.core.response.citation_verifier import CitationVerifier
-from src.core.response.claim_extractor import ClaimExtractor, NoopClaimExtractor, RuleBasedClaimExtractor
+from src.core.response.claim_extractor import (
+    ClaimExtractor,
+    NoopClaimExtractor,
+    RuleBasedClaimExtractor,
+)
 from src.core.response.confidence import AnswerConfidenceScorer
 from src.core.response.grounded_answer_builder import GroundedAnswerBuilder
 from src.core.response.hallucination_guard import HallucinationGuard
 from src.core.response.refusal_policy import RefusalPolicy, RefusalPolicyConfig
-from src.core.response.retrieval_status import (
-    RetrievalStatus,
-    assess_retrieval_status,
-    contexts_from_results,
-)
-from src.core.response.response_builder import ResponseBuilder, MCPToolResponse
+from src.core.response.response_builder import MCPToolResponse, ResponseBuilder
 from src.core.response.safety import PromptInjectionDetector
 from src.core.response.source_conflict import SourceConflictDetector
-from src.core.settings import load_settings, resolve_path, Settings
-from src.core.trace import TraceContext, TraceCollector
+from src.core.settings import Settings, load_settings, resolve_path
+from src.core.trace import TraceCollector, TraceContext
 from src.core.types import RetrievalResult
-from src.core.query_engine.query_cache import LruTtlCache
+from src.mcp_server.tools.query_knowledge_hub_formatting import (
+    answer_generation_disabled_answer,
+    answer_generation_failed_answer,
+    build_error_response,
+    context_summary,
+    dedupe,
+    format_answer_content,
+    insufficient_answer,
+    internal_error_message,
+    invalid_parameters_message,
+    no_results_answer,
+    source_dicts,
+    use_english,
+)
+from src.mcp_server.tools.query_knowledge_hub_handlers import (
+    build_answer_response,
+    build_contexts_response,
+    retrieve_page_results,
+    select_initializer,
+)
+from src.mcp_server.tools.query_knowledge_hub_schema import (
+    TOOL_DESCRIPTION,
+    TOOL_INPUT_SCHEMA,
+    TOOL_NAME,
+    QueryKnowledgeHubConfig,
+)
 from src.observability.audit import AuditLogger
 from src.observability.redaction import redact_text
 from src.security.acl_filter import ACLFilter
@@ -53,89 +76,6 @@ if TYPE_CHECKING:
     from src.core.query_engine.reranker import CoreReranker
 
 logger = logging.getLogger(__name__)
-
-
-# Tool metadata
-TOOL_NAME = "query_knowledge_hub"
-TOOL_DESCRIPTION = """Search the knowledge base for relevant documents.
-
-This tool uses hybrid search (semantic + keyword) to find the most relevant 
-documents matching your query. Results include source citations for reference.
-
-Parameters:
-- query: Your search question or keywords
-- top_k: Maximum number of results (default: 5)
-- collection: Limit search to a specific document collection
-"""
-
-TOOL_INPUT_SCHEMA: Dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "query": {
-            "type": "string",
-            "description": "The search query or question to find relevant documents for.",
-        },
-        "top_k": {
-            "type": "integer",
-            "description": "Maximum number of results to return.",
-            "default": 5,
-            "minimum": 1,
-            "maximum": 20,
-        },
-        "collection": {
-            "type": "string",
-            "description": "Optional collection name to limit the search scope.",
-        },
-        "mode": {
-            "type": "string",
-            "enum": ["contexts", "answer", "page"],
-            "description": (
-                "Return text contexts, generate a grounded answer, or retrieve "
-                "complete PDF page screenshots."
-            ),
-            "default": "contexts",
-        },
-        "answer_style": {
-            "type": "string",
-            "enum": ["concise", "detailed", "bullet"],
-            "description": "Answer style used when mode='answer'.",
-            "default": "concise",
-        },
-        "language": {
-            "type": "string",
-            "enum": ["auto", "zh", "en"],
-            "description": "Answer language used when mode='answer'.",
-            "default": "auto",
-        },
-        "include_sources": {
-            "type": "boolean",
-            "description": "Whether to include source metadata in the structured response.",
-            "default": True,
-        },
-        "include_citations": {
-            "type": "boolean",
-            "description": "Whether to include citation metadata in the structured response.",
-            "default": True,
-        },
-    },
-    "required": ["query"],
-}
-
-
-@dataclass
-class QueryKnowledgeHubConfig:
-    """Configuration for query_knowledge_hub tool.
-    
-    Attributes:
-        default_top_k: Default number of results if not specified
-        max_top_k: Maximum allowed top_k value
-        default_collection: Default collection if not specified
-        enable_rerank: Whether to apply reranking
-    """
-    default_top_k: int = 5
-    max_top_k: int = 20
-    default_collection: str = "default"
-    enable_rerank: bool = True
 
 
 class QueryKnowledgeHubTool:
@@ -309,11 +249,11 @@ class QueryKnowledgeHubTool:
         logger.info(f"Initializing query components for collection: {collection}")
         
         # Import here to avoid circular imports and allow lazy loading
-        from src.core.query_engine.query_processor import QueryProcessor
-        from src.core.query_engine.hybrid_search import create_hybrid_search
         from src.core.query_engine.dense_retriever import create_dense_retriever
-        from src.core.query_engine.sparse_retriever import create_sparse_retriever
+        from src.core.query_engine.hybrid_search import create_hybrid_search
+        from src.core.query_engine.query_processor import QueryProcessor
         from src.core.query_engine.reranker import create_core_reranker
+        from src.core.query_engine.sparse_retriever import create_sparse_retriever
         from src.libs.embedding.embedding_factory import EmbeddingFactory
         from src.libs.vector_store.vector_store_factory import VectorStoreFactory
         
@@ -502,11 +442,7 @@ class QueryKnowledgeHubTool:
             # Run blocking I/O (embedding API, ChromaDB, BM25) in a thread
             # to avoid blocking the async event loop / MCP stdio transport
             _init_t0 = time.perf_counter()
-            initializer = (
-                self._ensure_page_initialized
-                if effective_mode == "page"
-                else self._ensure_initialized
-            )
+            initializer = select_initializer(self, effective_mode)
             await asyncio.to_thread(initializer, effective_collection)
             _init_elapsed = (time.perf_counter() - _init_t0) * 1000.0
             trace.record_stage("initialization", {
@@ -517,10 +453,11 @@ class QueryKnowledgeHubTool:
             # Perform hybrid search (blocking: embedding API + DB queries)
             if effective_mode == "page":
                 results = await asyncio.to_thread(
-                    self._page_retriever.retrieve,
+                    retrieve_page_results,
+                    self,
                     query,
-                    top_k=effective_top_k,
-                    request_context=request_context,
+                    effective_top_k,
+                    request_context,
                 )
             else:
                 results = await asyncio.to_thread(
@@ -831,57 +768,16 @@ class QueryKnowledgeHubTool:
         trace: Optional[Any],
         response_mode: str = "contexts",
     ) -> MCPToolResponse:
-        answer_settings = self._answer_generation_settings()
-        status = assess_retrieval_status(
-            results,
-            min_contexts=getattr(answer_settings, "min_contexts", 1),
-            min_score=getattr(answer_settings, "min_score", 0.2),
-        )
-        contexts = contexts_from_results(results)
-        response = self._response_builder.build(
+        return build_contexts_response(
+            self,
             results=results,
             query=query,
             collection=collection,
+            include_sources=include_sources,
+            include_citations=include_citations,
+            trace=trace,
+            response_mode=response_mode,
         )
-        if not include_citations:
-            response.citations = []
-
-        response.metadata.update({
-            "mode": response_mode,
-            "query": query,
-            "collection": collection,
-            "retrieval_status": status.value,
-            "trace_id": getattr(trace, "trace_id", None),
-            "results": [
-                context.to_result_dict(index, include_citation=include_citations)
-                for index, context in enumerate(contexts, start=1)
-            ],
-            "sources": self._source_dicts(contexts) if include_sources else [],
-        })
-        from src.core.response.video_segment_assembler import VideoSegmentAssembler
-
-        video_segments = VideoSegmentAssembler().assemble(results)
-        if video_segments:
-            response.metadata["video_segments"] = [
-                {
-                    "video_source": segment.video_source,
-                    "start_ms": segment.start_ms,
-                    "end_ms": segment.end_ms,
-                    "evidence_ids": [
-                        item.chunk_id for item in segment.evidence
-                    ],
-                    "representative_image": segment.representative_image,
-                }
-                for segment in video_segments
-            ]
-
-        self._record_mode_trace(
-            trace,
-            mode=response_mode,
-            retrieval_status=status.value,
-            returned_context_count=len(contexts),
-        )
-        return response
 
     def _build_answer_response(
         self,
@@ -895,240 +791,18 @@ class QueryKnowledgeHubTool:
         trace: Optional[Any],
         request_context: Optional[RequestContext] = None,
     ) -> MCPToolResponse:
-        answer_settings = self._answer_generation_settings()
-        status = assess_retrieval_status(
+        return build_answer_response(
+            self,
+            query,
             results,
-            min_contexts=getattr(answer_settings, "min_contexts", 1),
-            min_score=getattr(answer_settings, "min_score", 0.2),
-        )
-        contexts = contexts_from_results(
-            results,
-            max_context_chars=getattr(answer_settings, "max_context_chars", 8000),
-        )
-
-        warnings: list[str] = []
-        rerank_metadata = dict(getattr(trace, "metadata", {}).get("rerank_metadata", {}) or {}) if trace else {}
-        if rerank_metadata.get("used_fallback"):
-            warnings.append("RERANK_FALLBACK_USED")
-        if rerank_metadata.get("error_code"):
-            warnings.append(str(rerank_metadata["error_code"]))
-        fallback_reason: Optional[str] = None
-        llm_latency_ms = 0.0
-        retryable = False
-        refused = False
-        refusal_reason: Optional[str] = None
-
-        safety_settings = getattr(getattr(self.settings, "response", None), "safety", None)
-        safety_enabled = bool(getattr(safety_settings, "prompt_injection_detection", True))
-        safety_before = self._get_prompt_injection_detector().check(
-            query=query,
-            contexts=contexts,
-        ) if safety_enabled else None
-        if safety_before is not None:
-            warnings.extend(safety_before.warnings)
-
-        pre_decision = self._get_refusal_policy().decide(
-            query=query,
-            results=results,
-            retrieval_status=status,
-            warnings=warnings,
-            prompt_injection=bool(safety_before and safety_before.detected),
-        )
-
-        if pre_decision.should_refuse:
-            answer = pre_decision.message or self._no_results_answer(query, language)
-            warnings.extend(pre_decision.warnings)
-            refused = True
-            refusal_reason = pre_decision.reason
-            retryable = pre_decision.retryable
-            fallback_reason = (pre_decision.reason or "refused").lower()
-        elif status == RetrievalStatus.NO_RESULTS:
-            answer = self._no_results_answer(query, language)
-            warnings.append("NO_RETRIEVAL_RESULTS")
-            fallback_reason = "no_results"
-        elif status == RetrievalStatus.INSUFFICIENT:
-            answer = self._insufficient_answer(contexts, query, language)
-            warnings.append("INSUFFICIENT_RETRIEVAL_RESULTS")
-            fallback_reason = "insufficient_retrieval"
-        elif not bool(getattr(answer_settings, "enabled", True)):
-            answer = self._answer_generation_disabled_answer(contexts, query, language)
-            warnings.append("ANSWER_GENERATION_DISABLED")
-            fallback_reason = "answer_generation_disabled"
-        else:
-            try:
-                generated = self._get_answer_generator().generate(
-                    query=query,
-                    contexts=contexts,
-                    answer_style=answer_style,
-                    language=language,
-                    trace=trace,
-                )
-                answer = generated.answer
-                llm_latency_ms = generated.llm_latency_ms
-                warnings.extend(generated.warnings)
-                fallback_reason = generated.fallback_reason
-            except Exception as exc:
-                logger.warning(
-                    "Answer generation failed, using grounded fallback: error_type=%s",
-                    type(exc).__name__,
-                )
-                answer = self._answer_generation_failed_answer(contexts, query, language)
-                warnings.append("ANSWER_GENERATION_FAILED")
-                fallback_reason = "answer_generation_failed"
-                retryable = True
-
-        if bool(getattr(getattr(answer_settings, "hallucination_guard", None), "enabled", True)):
-            guard_result = self._hallucination_guard.validate(answer, contexts, status)
-            answer = guard_result.answer
-            warnings.extend(guard_result.warnings)
-
-        safety_after = self._get_prompt_injection_detector().check(answer=answer) if safety_enabled else None
-        if safety_after is not None:
-            warnings.extend(safety_after.warnings)
-
-        claim_settings = getattr(getattr(self.settings, "response", None), "claim_extraction", None)
-        claim_extractor = self._get_claim_extractor()
-        claims = claim_extractor.extract(answer) if bool(getattr(claim_settings, "enabled", True)) else []
-        citation_records = [CitationRecord.from_context(context) for context in contexts]
-        citation_settings = getattr(getattr(self.settings, "response", None), "citation_verification", None)
-        if bool(getattr(citation_settings, "enabled", True)):
-            citation_verification = self._get_citation_verifier().verify(
-                answer=answer,
-                claims=claims,
-                contexts=contexts,
-                citations=citation_records,
-                request_context=request_context,
-            )
-        else:
-            citation_verification = self._get_citation_verifier().verify(
-                answer=answer,
-                claims=[],
-                contexts=contexts,
-                citations=citation_records,
-                request_context=request_context,
-            )
-        warnings.extend(citation_verification.warnings)
-
-        conflict_settings = getattr(getattr(self.settings, "response", None), "source_conflict", None)
-        conflict_result = (
-            self._get_source_conflict_detector().detect(contexts)
-            if bool(getattr(conflict_settings, "enabled", True))
-            else type("EmptyConflict", (), {"conflicts": [], "warnings": []})()
-        )
-        warnings.extend(conflict_result.warnings)
-        if conflict_result.conflicts and not pre_decision.should_refuse:
-            conflict_notice = (
-                "The knowledge-base sources conflict and require human confirmation."
-                if self._use_english(query, language)
-                else "知识库来源存在冲突，需要人工确认。"
-            )
-            if conflict_notice not in answer:
-                answer = f"{answer.rstrip()}\n\n{conflict_notice}"
-
-        post_decision = self._get_refusal_policy().decide(
-            query=query,
-            results=results,
-            retrieval_status=status,
-            citation_result=citation_verification,
-            warnings=warnings,
-            prompt_injection=bool(
-                (safety_before and safety_before.detected)
-                or (safety_after and safety_after.detected)
-            ),
-            permission_denied="UNAUTHORIZED_CITATION_REMOVED" in citation_verification.warnings,
-            answer=answer,
-        )
-        if post_decision.should_refuse:
-            answer = post_decision.message or answer
-            warnings.extend(post_decision.warnings)
-            refused = True
-            refusal_reason = post_decision.reason
-            retryable = retryable or post_decision.retryable
-            fallback_reason = (post_decision.reason or "refused").lower()
-
-        valid_citation_ids = {record.citation_id for record in citation_verification.valid_citations}
-        safe_contexts = [context for context in contexts if context.citation_id in valid_citation_ids]
-        safe_results = [result for result in results if result.chunk_id in {context.chunk_id for context in safe_contexts}]
-        if not safe_contexts and not contexts:
-            safe_contexts = []
-
-        confidence_settings = getattr(getattr(self.settings, "response", None), "confidence", None)
-        confidence_result = self._get_confidence_scorer().score(
-            answer=answer,
-            results=results,
-            contexts=safe_contexts,
-            retrieval_status=status,
-            citation_result=citation_verification,
-            source_conflicts=conflict_result.conflicts,
-            refused=refused,
-        ) if bool(getattr(confidence_settings, "enabled", True)) else self._get_confidence_scorer().score(
-            answer=answer,
-            results=results,
-            contexts=safe_contexts,
-            retrieval_status=status,
-            citation_result=citation_verification,
-            source_conflicts=conflict_result.conflicts,
-            refused=refused,
-        )
-
-        warnings = self._dedupe(warnings)
-        grounded = self._grounded_answer_builder.build(
-            query=query,
-            generated_answer=answer,
-            contexts=safe_contexts,
-            retrieval_status=status,
-            collection=collection,
-            trace_id=getattr(trace, "trace_id", None),
-            warnings=warnings,
-            include_sources=include_sources,
-            include_citations=include_citations,
-            citation_records=citation_verification.valid_citations,
-            refused=refused,
-            refusal_reason=refusal_reason,
-            confidence_result=confidence_result,
-            citation_verification=citation_verification,
-            claims=claims,
-            source_conflicts=conflict_result.conflicts,
-            rerank_metadata=rerank_metadata,
-        )
-        payload = grounded.to_dict()
-        payload.update({
-            "answer_style": answer_style,
-            "language": language,
-            "llm_latency_ms": round(llm_latency_ms, 2),
-            "fallback_reason": fallback_reason,
-            "retryable": retryable,
-        })
-
-        citations = self._response_builder.citation_generator.generate(safe_results)
-        response = MCPToolResponse(
-            content=self._format_answer_content(payload),
-            citations=citations if include_citations else [],
-            metadata=payload,
-            is_empty=status == RetrievalStatus.NO_RESULTS,
-        )
-
-        self._record_mode_trace(
+            collection,
+            answer_style,
+            language,
+            include_sources,
+            include_citations,
             trace,
-            mode="answer",
-            retrieval_status=status.value,
-            used_chunk_ids=payload["used_chunk_ids"],
-            answer_length=len(answer),
-            citation_count=len(payload["citations"]),
-            hallucination_warnings=warnings,
-            refused=refused,
-            refusal_reason=refusal_reason,
-            confidence=confidence_result.label,
-            confidence_score=confidence_result.score,
-            confidence_factors=confidence_result.factors,
-            citation_verification=citation_verification.to_dict(),
-            unsupported_claim_count=citation_verification.unsupported_claim_count,
-            citation_coverage=citation_verification.citation_coverage,
-            invalid_citations=citation_verification.invalid_citations,
-            llm_latency_ms=round(llm_latency_ms, 2),
-            fallback_reason=fallback_reason,
+            request_context,
         )
-        return response
 
     def _get_answer_generator(self) -> AnswerGenerator:
         if self._answer_generator is None:
@@ -1229,29 +903,10 @@ class QueryKnowledgeHubTool:
             trace.record_stage("response_mode", metadata)
 
     def _format_answer_content(self, payload: Dict[str, Any]) -> str:
-        lines = ["## Answer", "", payload.get("answer", "")]
-        citations = payload.get("citations") or []
-        if citations:
-            lines.extend(["", "## Citations"])
-            for citation in citations:
-                page = citation.get("page")
-                page_text = "" if page is None else f", page={page}"
-                lines.append(
-                    f"[{citation['citation_id']}] source={citation['source']}"
-                    f"{page_text}, chunk_id={citation['chunk_id']}"
-                )
-        if payload.get("warnings"):
-            lines.extend(["", "## Warnings"])
-            lines.extend(f"- {warning}" for warning in payload["warnings"])
-        return "\n".join(lines)
+        return format_answer_content(payload)
 
     def _no_results_answer(self, query: str, language: str) -> str:
-        if self._use_english(query, language):
-            return (
-                "I could not retrieve enough relevant information from the knowledge base, "
-                "so I cannot answer this question based on the current corpus."
-            )
-        return "未在知识库中检索到足够相关的信息，因此无法基于当前知识库回答该问题。"
+        return no_results_answer(query, language)
 
     def _insufficient_answer(
         self,
@@ -1259,14 +914,7 @@ class QueryKnowledgeHubTool:
         query: str,
         language: str,
     ) -> str:
-        if self._use_english(query, language):
-            prefix = (
-                "The current knowledge base does not contain enough strong evidence. "
-                "The following is only a brief summary of possibly relevant context:"
-            )
-        else:
-            prefix = "当前知识库中的相关信息不足，以下仅是可能相关内容的简要概括："
-        return self._context_summary(prefix, contexts)
+        return insufficient_answer(contexts, query, language)
 
     def _answer_generation_disabled_answer(
         self,
@@ -1274,12 +922,7 @@ class QueryKnowledgeHubTool:
         query: str,
         language: str,
     ) -> str:
-        prefix = (
-            "Answer generation is disabled; returning grounded context summary:"
-            if self._use_english(query, language)
-            else "服务端答案生成已关闭，返回基于检索上下文的概括："
-        )
-        return self._context_summary(prefix, contexts)
+        return answer_generation_disabled_answer(contexts, query, language)
 
     def _answer_generation_failed_answer(
         self,
@@ -1287,30 +930,13 @@ class QueryKnowledgeHubTool:
         query: str,
         language: str,
     ) -> str:
-        prefix = (
-            "The answer generation service is unavailable; returning grounded context summary:"
-            if self._use_english(query, language)
-            else "答案生成服务暂不可用，返回基于检索上下文的概括："
-        )
-        return self._context_summary(prefix, contexts)
+        return answer_generation_failed_answer(contexts, query, language)
 
     def _context_summary(self, prefix: str, contexts: list[Any]) -> str:
-        lines = [prefix]
-        for context in contexts[:3]:
-            snippet = " ".join((context.text or "").split())[:220]
-            lines.append(f"- {snippet} [{context.citation_id}]")
-        return "\n".join(lines)
+        return context_summary(prefix, contexts)
 
     def _source_dicts(self, contexts: list[Any]) -> list[dict[str, Any]]:
-        seen = set()
-        sources = []
-        for context in contexts:
-            key = (context.source, context.page, context.chunk_id)
-            if key in seen:
-                continue
-            seen.add(key)
-            sources.append(context.to_source_dict())
-        return sources
+        return source_dicts(contexts)
 
     @staticmethod
     def _normalize_mode(mode: str) -> str:
@@ -1326,21 +952,11 @@ class QueryKnowledgeHubTool:
 
     @staticmethod
     def _use_english(query: str, language: str) -> bool:
-        if language == "en":
-            return True
-        if language == "zh":
-            return False
-        return all(ord(char) < 128 for char in query)
+        return use_english(query, language)
 
     @staticmethod
     def _dedupe(items: list[str]) -> list[str]:
-        seen = set()
-        output = []
-        for item in items:
-            if item not in seen:
-                seen.add(item)
-                output.append(item)
-        return output
+        return dedupe(items)
     
     def _build_error_response(
         self,
@@ -1348,35 +964,7 @@ class QueryKnowledgeHubTool:
         collection: str,
         error_message: str,
     ) -> MCPToolResponse:
-        """Build error response.
-        
-        Args:
-            query: Original query.
-            collection: Target collection.
-            error_message: Error description.
-            
-        Returns:
-            MCPToolResponse indicating error.
-        """
-        content = f"## 查询失败\n\n"
-        content += f"查询: **{query}**\n"
-        content += f"集合: `{collection}`\n\n"
-        content += f"**错误信息:** {error_message}\n\n"
-        content += "请检查:\n"
-        content += "- 数据库连接是否正常\n"
-        content += "- 集合是否已创建并包含数据\n"
-        content += "- 配置文件是否正确\n"
-        
-        return MCPToolResponse(
-            content=content,
-            citations=[],
-            metadata={
-                "query": query,
-                "collection": collection,
-                "error": error_message,
-            },
-            is_empty=True,
-        )
+        return build_error_response(query, collection, error_message)
 
 
 # Module-level tool instance (lazy-initialized)
@@ -1456,7 +1044,7 @@ async def query_knowledge_hub_handler(
             content=[
                 types.TextContent(
                     type="text",
-                    text=f"参数错误: {e}",
+                    text=invalid_parameters_message(e),
                 )
             ],
             isError=True,
@@ -1468,7 +1056,7 @@ async def query_knowledge_hub_handler(
             content=[
                 types.TextContent(
                     type="text",
-                    text=f"内部错误: 查询处理失败",
+                    text=internal_error_message("查询处理"),
                 )
             ],
             isError=True,

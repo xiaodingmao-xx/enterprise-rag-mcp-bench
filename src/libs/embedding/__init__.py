@@ -8,8 +8,13 @@ This package contains embedding service abstractions and implementations:
 """
 
 from src.libs.embedding.azure_embedding import AzureEmbedding
+from src.libs.embedding.bailian_text_embedding import BailianTextEmbedding
 from src.libs.embedding.base_embedding import BaseEmbedding
 from src.libs.embedding.embedding_factory import EmbeddingFactory
+from src.libs.embedding.free_tier_embedding import (
+    FreeTierConfigurationError,
+    FreeTierEmbedding,
+)
 from src.libs.embedding.ollama_embedding import OllamaEmbedding
 from src.libs.embedding.openai_embedding import OpenAIEmbedding
 
@@ -18,5 +23,8 @@ __all__ = [
     "EmbeddingFactory",
     "OpenAIEmbedding",
     "AzureEmbedding",
+    "BailianTextEmbedding",
+    "FreeTierConfigurationError",
+    "FreeTierEmbedding",
     "OllamaEmbedding",
 ]

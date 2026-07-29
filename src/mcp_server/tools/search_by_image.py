@@ -14,35 +14,30 @@ from mcp import types
 
 from src.api.errors import APIError
 from src.core.ingestion_service import resolve_uploaded_file
-from src.core.response.multimodal_assembler import MultimodalAssembler
-from src.core.response.response_builder import MCPToolResponse, ResponseBuilder
+from src.core.response.response_builder import MCPToolResponse
 from src.core.settings import load_settings, resolve_path
 from src.core.types import RetrievalResult
+from src.mcp_server.tools.query_knowledge_hub_formatting import (
+    internal_error_message,
+    invalid_parameters_message,
+    split_base64_image,
+)
+from src.mcp_server.tools.query_knowledge_hub_handlers import (
+    build_image_search_response,
+)
+from src.mcp_server.tools.query_knowledge_hub_schema import (
+    SEARCH_BY_IMAGE_DESCRIPTION as TOOL_DESCRIPTION,
+)
+from src.mcp_server.tools.query_knowledge_hub_schema import (
+    SEARCH_BY_IMAGE_INPUT_SCHEMA as TOOL_INPUT_SCHEMA,
+)
+from src.mcp_server.tools.query_knowledge_hub_schema import (
+    SEARCH_BY_IMAGE_NAME as TOOL_NAME,
+)
 from src.security.acl_filter import ACLFilter
 from src.security.context import RequestContext, resolve_request_context
 
 logger = logging.getLogger(__name__)
-
-TOOL_NAME = "search_by_image"
-TOOL_DESCRIPTION = (
-    "Search a collection using an image from the restricted upload directory "
-    "or a Base64-encoded JPG, PNG, or BMP."
-)
-TOOL_INPUT_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "image": {"type": "string"},
-        "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
-        "collection": {"type": "string"},
-        "mode": {
-            "type": "string",
-            "enum": ["images", "text", "multimodal"],
-            "default": "multimodal",
-        },
-    },
-    "required": ["image"],
-}
-
 
 class SearchByImageTool:
     """Cross-modal image search with an upload-directory security boundary."""
@@ -107,22 +102,14 @@ class SearchByImageTool:
                 else []
             )
             image_results = vision_results if mode in {"images", "multimodal"} else []
-            self._attach_image_references(image_results)
-            response = self._response_builder().build(
-                [*text_results, *image_results],
-                query="[image query]",
+            return build_image_search_response(
+                self,
+                text_results=text_results,
+                image_results=image_results,
+                vision_result_count=len(vision_results),
                 collection=target_collection,
-                include_images=mode in {"images", "multimodal"},
+                mode=mode,
             )
-            response.metadata.update(
-                {
-                    "query_modality": "image",
-                    "mode": mode,
-                    "vision_result_count": len(vision_results),
-                    "text_result_count": len(text_results),
-                }
-            )
-            return response
         finally:
             if temporary:
                 try:
@@ -140,8 +127,7 @@ class SearchByImageTool:
         upload_dir = self._upload_dir()
         candidate = Path(image)
         if not image.startswith("data:") and (
-            candidate.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}
-            or candidate.exists()
+            candidate.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"} or candidate.exists()
         ):
             try:
                 return resolve_uploaded_file(image, upload_dir), False
@@ -163,9 +149,7 @@ class SearchByImageTool:
             raw = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError) as exc:
             raise ValueError("image is not valid Base64") from exc
-        max_bytes = int(
-            getattr(self.settings.vision_embedding, "max_image_bytes", 3 * 1024 * 1024)
-        )
+        max_bytes = int(getattr(self.settings.vision_embedding, "max_image_bytes", 3 * 1024 * 1024))
         if not raw or len(raw) > max_bytes:
             raise ValueError(f"Base64 image must contain 1 to {max_bytes} bytes")
         upload_dir.mkdir(parents=True, exist_ok=True)
@@ -181,22 +165,7 @@ class SearchByImageTool:
 
     @staticmethod
     def _split_base64(image: str) -> tuple[str, str]:
-        if image.startswith("data:"):
-            header, separator, encoded = image.partition(",")
-            if not separator or ";base64" not in header:
-                raise ValueError("image data URI must use Base64 encoding")
-            return header[5:].split(";", 1)[0].lower(), encoded
-        try:
-            raw = base64.b64decode(image, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise ValueError("image must be an upload path or valid Base64") from exc
-        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-            return "image/png", image
-        if raw.startswith(b"\xff\xd8\xff"):
-            return "image/jpeg", image
-        if raw.startswith(b"BM"):
-            return "image/bmp", image
-        raise ValueError("Raw Base64 image must be JPG, PNG, or BMP")
+        return split_base64_image(image)
 
     def _upload_dir(self) -> Path:
         ingestion = getattr(self.settings, "ingestion", None)
@@ -276,24 +245,6 @@ class SearchByImageTool:
             if record.get("id")
         ]
 
-    @staticmethod
-    def _attach_image_references(results: list[RetrievalResult]) -> None:
-        for result in results:
-            image_id = str(result.metadata.get("image_id") or result.chunk_id)
-            result.metadata["images"] = [
-                {
-                    "id": image_id,
-                    "page": result.metadata.get("page_number"),
-                }
-            ]
-
-    def _response_builder(self) -> ResponseBuilder:
-        return ResponseBuilder(
-            multimodal_assembler=MultimodalAssembler(
-                image_storage=self._get_image_storage(),
-            )
-        )
-
 
 _tool_instance: SearchByImageTool | None = None
 
@@ -328,13 +279,13 @@ async def search_by_image_handler(
         )
     except ValueError as exc:
         return types.CallToolResult(
-            content=[types.TextContent(type="text", text=f"参数错误: {exc}")],
+            content=[types.TextContent(type="text", text=invalid_parameters_message(exc))],
             isError=True,
         )
     except Exception:
         logger.exception("search_by_image handler failed")
         return types.CallToolResult(
-            content=[types.TextContent(type="text", text="内部错误: 图像检索失败")],
+            content=[types.TextContent(type="text", text=internal_error_message("图像检索"))],
             isError=True,
         )
 

@@ -102,6 +102,12 @@ class LLMFactory:
             >>> llm = LLMFactory.create(settings)
             >>> response = llm.chat([Message(role='user', content='Hello')])
         """
+        free_tier = getattr(settings, "bailian_free_tier", None)
+        if free_tier is not None and free_tier.enabled:
+            from src.libs.llm.free_tier_llm import FreeTierLLM
+
+            return FreeTierLLM(settings=settings, **override_kwargs)
+
         # Extract provider name from settings
         try:
             provider_name = settings.llm.provider.lower()

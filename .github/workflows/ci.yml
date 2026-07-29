@@ -32,31 +32,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      # addopts in pyproject already carries -m "not llm", so no test here
-      # reaches a paid API. The excluded modules below fail on a clean tree
-      # for reasons unrelated to the code under test; they are excluded so
-      # this job gates the other ~1600 tests instead of being permanently red.
-      #
-      #   test_ragas_evaluator / test_embedding_providers_smoke
-      #       build settings from Mock objects that now fail validation
-      #       ("embedding.max_batch_size must be a positive integer, got <Mock>")
-      #   test_ingestion_pipeline / test_mcp_client / test_mcp_resources
-      #       need a populated index and a configured provider
-      #   test_dashboard_smoke
-      #       AppTest.from_function cannot read the source of a
-      #       locally-defined function under this interpreter
-      #
-      # Re-include each one as it is repaired; do not add to this list without
-      # the same kind of note.
+      # addopts in pyproject carries -m "not llm", so the complete offline
+      # suite is safe to run without external provider credentials.
       - name: Run tests
-        run: |
-          python -m pytest -q \
-            --ignore=tests/unit/test_ragas_evaluator.py \
-            --ignore=tests/unit/test_embedding_providers_smoke.py \
-            --ignore=tests/integration/test_ingestion_pipeline.py \
-            --ignore=tests/e2e/test_dashboard_smoke.py \
-            --ignore=tests/e2e/test_mcp_client.py \
-            --ignore=tests/e2e/test_mcp_resources.py
+        run: python -m pytest -q
 
   lint-blocking:
     name: Lint (correctness rules)

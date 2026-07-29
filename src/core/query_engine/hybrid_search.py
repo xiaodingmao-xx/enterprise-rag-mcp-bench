@@ -23,7 +23,13 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from src.core.types import ProcessedQuery, RetrievalResult
 from src.core.query_engine.retrieval_filter import RetrievalFilter, validate_retrieval_filter
-from src.core.query_engine.query_rewriter import NoopQueryRewriter, QueryRewriter, RuleBasedQueryRewriter
+from src.core.query_engine.query_rewriter import (
+    LLMQueryRewriter,
+    NoopQueryRewriter,
+    QueryRewriter,
+    RuleBasedQueryRewriter,
+    build_llm_rewrite_fn,
+)
 from src.core.query_engine.score_booster import ScoreBooster, ScoreBoostConfig
 from src.observability.redaction import redact_text
 from src.security.acl_filter import ACLFilter
@@ -417,11 +423,28 @@ class HybridSearch:
     def _build_query_rewriter(settings: Optional[Settings]) -> QueryRewriter:
         retrieval = getattr(settings, "retrieval", None) if settings is not None else None
         config = getattr(retrieval, "query_rewrite", {}) or {}
-        if isinstance(config, dict) and config.get("enabled") and config.get("provider") == "rule_based":
+        if not isinstance(config, dict) or config.get("enabled") is not True:
+            return NoopQueryRewriter()
+
+        provider = str(config.get("provider", "noop")).strip().lower()
+        if provider == "rule_based":
             return RuleBasedQueryRewriter(
                 synonyms=config.get("synonyms", {}),
                 abbreviations=config.get("abbreviations", {}),
                 max_generated_queries=config.get("max_generated_queries", 3),
+            )
+        if provider == "llm" and settings is not None:
+            from src.libs.llm.llm_factory import LLMFactory
+
+            token_budget = int(config.get("token_budget", 512))
+            llm = LLMFactory.create(settings)
+            return LLMQueryRewriter(
+                rewrite_fn=build_llm_rewrite_fn(
+                    llm,
+                    token_budget=token_budget,
+                ),
+                timeout_seconds=float(config.get("timeout_seconds", 3.0)),
+                token_budget=token_budget,
             )
         return NoopQueryRewriter()
 

@@ -6,7 +6,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from src.core.types import Chunk
+from src.ingestion.embedding.vision_embedding_cache import (
+    SQLiteVisionEmbeddingCache,
+)
 from src.ingestion.transform.image_embedder import ImageEmbedder
 from src.libs.embedding.multimodal import VisionEmbeddingResult
 
@@ -27,7 +32,11 @@ class FakeImageStorage:
 class FakeVisionEmbedding:
     model = "joint-test-model"
 
+    def __init__(self) -> None:
+        self.image_calls = 0
+
     def embed_image(self, image_path: str) -> VisionEmbeddingResult:
+        self.image_calls += 1
         if image_path.endswith("broken.png"):
             raise RuntimeError("bad image")
         value = 1.0 if image_path.endswith("diagram.png") else 2.0
@@ -55,9 +64,35 @@ class RecordingTrace:
         self.stages[name] = data
 
 
-def _settings(*, enabled: bool) -> Any:
+class FailingCache:
+    def __init__(self, *, operation: str) -> None:
+        self.operation = operation
+
+    def get(self, *_: Any, **__: Any) -> None:
+        if self.operation == "get":
+            raise OSError("cache read failed")
+        return None
+
+    def set(self, *_: Any, **__: Any) -> None:
+        if self.operation == "set":
+            raise OSError("cache write failed")
+
+
+def _settings(
+    *,
+    enabled: bool,
+    cache_enabled: bool = True,
+    cache_path: str = "./data/db/vision_embedding_cache.db",
+) -> Any:
     return SimpleNamespace(
-        vision_embedding=SimpleNamespace(enabled=enabled),
+        vision_embedding=SimpleNamespace(
+            enabled=enabled,
+            provider="dashscope",
+            model="joint-test-model",
+            dimensions=2,
+            cache_enabled=cache_enabled,
+            cache_path=cache_path,
+        ),
     )
 
 
@@ -74,6 +109,21 @@ def test_disabled_image_embedder_creates_no_provider_or_store() -> None:
     )
 
     assert result is None
+
+
+def test_cache_initialization_failure_does_not_block_embedder(
+    tmp_path: Path,
+) -> None:
+    result = ImageEmbedder.from_settings(
+        _settings(enabled=True, cache_path=str(tmp_path)),
+        collection="manuals",
+        image_storage=FakeImageStorage([]),
+        provider_factory=lambda _: FakeVisionEmbedding(),
+        store_factory=lambda *_args, **_kwargs: RecordingStore(),
+    )
+
+    assert result is not None
+    assert result.cache is None
 
 
 def test_image_embedder_writes_acl_safe_metadata_to_vision_collection(
@@ -146,6 +196,80 @@ def test_image_embedder_writes_acl_safe_metadata_to_vision_collection(
             },
         }
     ]
+
+
+def test_identical_image_bytes_reuse_cached_embedding(tmp_path: Path) -> None:
+    first = tmp_path / "first.png"
+    second = tmp_path / "second.png"
+    first.write_bytes(b"identical")
+    second.write_bytes(b"identical")
+    provider = FakeVisionEmbedding()
+    store = RecordingStore()
+    embedder = ImageEmbedder(
+        collection="manuals",
+        image_storage=FakeImageStorage(
+            [
+                {"image_id": "img-1", "file_path": str(first), "page_num": 1},
+                {"image_id": "img-2", "file_path": str(second), "page_num": 2},
+            ]
+        ),
+        embedding=provider,
+        vector_store=store,
+        cache=SQLiteVisionEmbeddingCache(tmp_path / "vision.db"),
+        cache_provider="dashscope",
+        cache_model="joint-test-model",
+        cache_dimensions=2,
+    )
+
+    result = embedder.embed_registered_images(
+        doc_hash="doc-hash",
+        chunks=[],
+        chunk_ids=[],
+        source_path="manual.pdf",
+        tenant_id="tenant-a",
+    )
+
+    assert result.indexed == 2
+    assert [record["vector"] for record in store.records] == [
+        [2.0, 0.0],
+        [2.0, 0.0],
+    ]
+    assert provider.image_calls == 1
+
+
+@pytest.mark.parametrize("operation", ["get", "set"])
+def test_cache_failure_falls_back_without_losing_image(
+    tmp_path: Path,
+    operation: str,
+) -> None:
+    image = tmp_path / "diagram.png"
+    image.write_bytes(b"diagram")
+    provider = FakeVisionEmbedding()
+    store = RecordingStore()
+    embedder = ImageEmbedder(
+        collection="manuals",
+        image_storage=FakeImageStorage(
+            [{"image_id": "img-1", "file_path": str(image), "page_num": 1}]
+        ),
+        embedding=provider,
+        vector_store=store,
+        cache=FailingCache(operation=operation),
+        cache_provider="dashscope",
+        cache_model="joint-test-model",
+        cache_dimensions=2,
+    )
+
+    result = embedder.embed_registered_images(
+        doc_hash="doc-hash",
+        chunks=[],
+        chunk_ids=[],
+        source_path="manual.pdf",
+        tenant_id="tenant-a",
+    )
+
+    assert result.indexed == 1
+    assert result.failed == 0
+    assert store.records[0]["vector"] == [1.0, 0.0]
 
 
 def test_single_image_failure_is_skipped_and_counted_in_trace(

@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import os
+import shutil
 import sys
 import time
 from dataclasses import replace
@@ -30,8 +33,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--model")
     parser.add_argument("--device")
+    parser.add_argument(
+        "--cache-dir",
+        default="data/benchmarks/vidore_smoke/model_cache",
+        help="Explicit Hugging Face model cache directory.",
+    )
+    parser.add_argument("--minimum-free-gb", type=float, default=15)
     parser.add_argument("--allow-large-run", action="store_true")
-    parser.add_argument("--output-dir", default="eval/results")
+    parser.add_argument(
+        "--output-dir",
+        default="data/benchmarks/vidore_smoke/results",
+    )
     return parser.parse_args()
 
 
@@ -44,6 +56,99 @@ def validate_limit(limit: int, *, allow_large_run: bool = False) -> int:
             "--allow-large-run explicitly for a larger run"
         )
     return limit
+
+
+def validate_provenance(provider: str, model: str) -> tuple[str, str]:
+    """Return normalized provenance or refuse to emit unattributed metrics."""
+    normalized_provider = str(provider or "").strip()
+    normalized_model = str(model or "").strip()
+    if not normalized_provider:
+        raise ValueError("provider provenance is required")
+    if not normalized_model:
+        raise ValueError("model provenance is required")
+    return normalized_provider, normalized_model
+
+
+def resource_preflight(
+    cache_dir: Path,
+    *,
+    minimum_free_gb: float = 15,
+    device: str | None = None,
+) -> dict[str, Any]:
+    """Report whether a ViDoRe model run is safe to start."""
+    resolved_cache = cache_dir.resolve()
+    probe = resolved_cache
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    usage = shutil.disk_usage(probe)
+    free_disk_gb = round(usage.free / (1 << 30), 2)
+    dependencies = {
+        name: importlib.util.find_spec(name) is not None
+        for name in ("datasets", "torch", "transformers", "colpali_engine", "lancedb")
+    }
+    try:
+        import psutil
+
+        available_ram_gb = round(psutil.virtual_memory().available / (1 << 30), 2)
+    except ImportError:
+        available_ram_gb = None
+
+    selected_device = str(device or "auto").strip() or "auto"
+    if selected_device == "auto" and dependencies["torch"]:
+        import torch
+
+        selected_device = "cuda" if torch.cuda.is_available() else "cpu"
+    report = {
+        "cache_dir": str(resolved_cache),
+        "free_disk_gb": free_disk_gb,
+        "minimum_free_disk_gb": float(minimum_free_gb),
+        "available_ram_gb": available_ram_gb,
+        "device": selected_device,
+        "dependencies": dependencies,
+    }
+    report["ready"] = free_disk_gb >= minimum_free_gb and all(
+        dependencies.values()
+    )
+    return report
+
+
+def build_report(
+    *,
+    provider: str,
+    model: str,
+    dataset: str,
+    split: str,
+    rows: list[dict[str, Any]],
+    elapsed_seconds: float,
+    preflight: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the stable, attributable ViDoRe result contract."""
+    provider, model = validate_provenance(provider, model)
+    if not rows:
+        raise ValueError("at least one evaluated query is required")
+    per_query = []
+    for row in rows:
+        expected_id = str(row["id"])
+        retrieved = [str(item) for item in row["retrieved"]]
+        try:
+            rank = retrieved.index(expected_id) + 1
+        except ValueError:
+            rank = None
+        per_query.append({**row, "retrieved": retrieved, "rank": rank})
+    sample_count = len(per_query)
+    return {
+        "provider": provider,
+        "model": model,
+        "dataset": dataset,
+        "split": split,
+        "sample_count": sample_count,
+        "recall_at_5": sum(row["recall_at_5"] for row in per_query)
+        / sample_count,
+        "ndcg_at_5": sum(row["ndcg_at_5"] for row in per_query) / sample_count,
+        "elapsed_seconds": round(elapsed_seconds, 3),
+        "preflight": preflight,
+        "per_query": per_query,
+    }
 
 
 def _first(row: dict[str, Any], names: tuple[str, ...]) -> Any:
@@ -101,6 +206,24 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         device=args.device or settings.page_retrieval.device,
     )
     settings = replace(settings, page_retrieval=page_config)
+    provider_name, model_name = validate_provenance(
+        page_config.provider,
+        page_config.model,
+    )
+    cache_dir = PROJECT_ROOT / args.cache_dir
+    preflight = resource_preflight(
+        cache_dir,
+        minimum_free_gb=args.minimum_free_gb,
+        device=page_config.device,
+    )
+    if not preflight["ready"]:
+        raise RuntimeError(
+            "resource preflight blocked the run:\n"
+            + json.dumps(preflight, ensure_ascii=False, indent=2)
+        )
+    os.environ["HF_HOME"] = str(cache_dir)
+    os.environ["HF_HUB_CACHE"] = str(cache_dir / "hub")
+
     root = PROJECT_ROOT / "data" / "benchmarks" / "vidore_smoke"
     image_dir = root / "images"
     image_dir.mkdir(parents=True, exist_ok=True)
@@ -152,21 +275,23 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
                 "id": sample_id,
                 "query": query,
                 "retrieved": ids,
-                "recall@5": metrics.get("recall@5", metrics.get(f"recall@{args.top_k}")),
-                "ndcg@5": metrics.get("ndcg@5", metrics.get(f"ndcg@{args.top_k}")),
+                "recall_at_5": metrics.get(
+                    "recall@5", metrics.get(f"recall@{args.top_k}")
+                ),
+                "ndcg_at_5": metrics.get(
+                    "ndcg@5", metrics.get(f"ndcg@{args.top_k}")
+                ),
             }
         )
-    report = {
-        "dataset": args.dataset,
-        "split": args.split,
-        "sample_count": limit,
-        "model": page_config.model,
-        "device": page_config.device,
-        "recall@5": sum(item["recall@5"] for item in rows) / limit,
-        "ndcg@5": sum(item["ndcg@5"] for item in rows) / limit,
-        "elapsed_seconds": round(time.perf_counter() - started, 3),
-        "samples": rows,
-    }
+    report = build_report(
+        provider=provider_name,
+        model=model_name,
+        dataset=args.dataset,
+        split=args.split,
+        rows=rows,
+        elapsed_seconds=time.perf_counter() - started,
+        preflight=preflight,
+    )
     output_dir = PROJECT_ROOT / args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
     output = output_dir / (

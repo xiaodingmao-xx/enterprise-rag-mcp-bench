@@ -6,6 +6,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -175,6 +176,133 @@ def _float_or_default(value: Any, default: float, minimum: float = 0.0) -> float
     return max(minimum, parsed)
 
 
+def _parse_free_tier_expiry(value: Any, path: str) -> datetime:
+    if isinstance(value, datetime):
+        expires_at = value
+    elif isinstance(value, str):
+        try:
+            expires_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as error:
+            raise SettingsError(f"Expected ISO 8601 datetime for field: {path}") from error
+    else:
+        raise SettingsError(f"Expected ISO 8601 datetime for field: {path}")
+
+    if expires_at.tzinfo is None or expires_at.utcoffset() is None:
+        raise SettingsError(f"Expected timezone-aware datetime for field: {path}")
+    return expires_at
+
+
+def _parse_free_tier_capability(
+    value: Any,
+    capability: str,
+) -> FreeTierCapabilitySettings:
+    path = f"bailian_free_tier.capabilities.{capability}"
+    if value is None:
+        return FreeTierCapabilitySettings()
+    if not isinstance(value, list):
+        raise SettingsError(f"Expected list for field: {path}")
+
+    models: list[FreeTierModelSettings] = []
+    seen_models: set[str] = set()
+    for index, item in enumerate(value):
+        item_path = f"{path}[{index}]"
+        if not isinstance(item, dict):
+            raise SettingsError(f"Expected mapping for field: {item_path}")
+
+        model = item.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise SettingsError(f"Expected non-empty string for field: {item_path}.model")
+        model = model.strip()
+        if model in seen_models:
+            raise SettingsError(f"Found duplicate model in {path}: {model}")
+        seen_models.add(model)
+
+        confirmed = item.get("confirmed_free_tier_only", False)
+        if not isinstance(confirmed, bool):
+            raise SettingsError(
+                f"Expected boolean for field: {item_path}.confirmed_free_tier_only"
+            )
+
+        dimensions = item.get("dimensions")
+        if dimensions is not None and (
+            not isinstance(dimensions, int)
+            or isinstance(dimensions, bool)
+            or dimensions <= 0
+        ):
+            raise SettingsError(
+                f"Expected positive integer for field: {item_path}.dimensions"
+            )
+
+        models.append(
+            FreeTierModelSettings(
+                model=model,
+                expires_at=_parse_free_tier_expiry(
+                    item.get("expires_at"),
+                    f"{item_path}.expires_at",
+                ),
+                confirmed_free_tier_only=confirmed,
+                dimensions=dimensions,
+            )
+        )
+
+    return FreeTierCapabilitySettings(models=tuple(models))
+
+
+def _parse_bailian_free_tier(value: Any) -> BailianFreeTierSettings:
+    if value is None:
+        return BailianFreeTierSettings()
+    if not isinstance(value, dict):
+        raise SettingsError("Expected mapping for field: bailian_free_tier")
+
+    enabled = value.get("enabled", False)
+    strict = value.get("strict", True)
+    if not isinstance(enabled, bool):
+        raise SettingsError("Expected boolean for field: bailian_free_tier.enabled")
+    if not isinstance(strict, bool):
+        raise SettingsError("Expected boolean for field: bailian_free_tier.strict")
+
+    capabilities = value.get("capabilities", {})
+    if not isinstance(capabilities, dict):
+        raise SettingsError("Expected mapping for field: bailian_free_tier.capabilities")
+
+    base_url = value.get(
+        "base_url",
+        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    )
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise SettingsError("Expected non-empty string for field: bailian_free_tier.base_url")
+
+    exhausted_state_path = value.get(
+        "exhausted_state_path",
+        "./data/db/bailian_free_tier_state.json",
+    )
+    if not isinstance(exhausted_state_path, str) or not exhausted_state_path.strip():
+        raise SettingsError(
+            "Expected non-empty string for field: bailian_free_tier.exhausted_state_path"
+        )
+
+    api_key = value.get("api_key")
+    if api_key is not None and not isinstance(api_key, str):
+        raise SettingsError("Expected string for field: bailian_free_tier.api_key")
+
+    return BailianFreeTierSettings(
+        enabled=enabled,
+        strict=strict,
+        base_url=base_url.strip(),
+        api_key=api_key.strip() if api_key and api_key.strip() else None,
+        exhausted_state_path=exhausted_state_path.strip(),
+        text_generation=_parse_free_tier_capability(
+            capabilities.get("text_generation"),
+            "text_generation",
+        ),
+        ocr=_parse_free_tier_capability(capabilities.get("ocr"), "ocr"),
+        text_embedding=_parse_free_tier_capability(
+            capabilities.get("text_embedding"),
+            "text_embedding",
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class LLMSettings:
     provider: str
@@ -207,6 +335,35 @@ class EmbeddingSettings:
 
 
 @dataclass(frozen=True)
+class FreeTierModelSettings:
+    model: str
+    expires_at: datetime
+    confirmed_free_tier_only: bool = False
+    dimensions: int | None = None
+
+
+@dataclass(frozen=True)
+class FreeTierCapabilitySettings:
+    models: tuple[FreeTierModelSettings, ...] = ()
+
+
+@dataclass(frozen=True)
+class BailianFreeTierSettings:
+    enabled: bool = False
+    strict: bool = True
+    base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    api_key: str | None = None
+    exhausted_state_path: str = "./data/db/bailian_free_tier_state.json"
+    text_generation: FreeTierCapabilitySettings = field(
+        default_factory=FreeTierCapabilitySettings
+    )
+    ocr: FreeTierCapabilitySettings = field(default_factory=FreeTierCapabilitySettings)
+    text_embedding: FreeTierCapabilitySettings = field(
+        default_factory=FreeTierCapabilitySettings
+    )
+
+
+@dataclass(frozen=True)
 class VisionEmbeddingSettings:
     """Joint text-image embedding configuration."""
 
@@ -226,6 +383,8 @@ class VisionEmbeddingSettings:
     )
     api_key: Optional[str] = None
     device: str = "cpu"
+    cache_enabled: bool = True
+    cache_path: str = "./data/db/vision_embedding_cache.db"
 
 
 @dataclass(frozen=True)
@@ -282,7 +441,7 @@ class RetrievalSettings:
     sparse_top_k: int
     fusion_top_k: int
     rrf_k: int
-    sparse_backend: str = "json_bm25"
+    sparse_backend: str = "sqlite_fts5"
     fts5: FTS5Settings = field(default_factory=FTS5Settings)
     query_rewrite: Dict[str, Any] = field(default_factory=dict)
     tokenizer: Dict[str, Any] = field(default_factory=dict)
@@ -606,6 +765,9 @@ class Settings:
     rerank: RerankSettings
     evaluation: EvaluationSettings
     observability: ObservabilitySettings
+    bailian_free_tier: BailianFreeTierSettings = field(
+        default_factory=BailianFreeTierSettings
+    )
     security: SecuritySettings = field(default_factory=SecuritySettings)
     ingestion: Optional[IngestionSettings] = None
     vision_llm: Optional[VisionLLMSettings] = None
@@ -1105,6 +1267,13 @@ class Settings:
                 ),
                 api_key=vision_embedding.get("api_key"),
                 device=str(vision_embedding.get("device") or "cpu"),
+                cache_enabled=bool(
+                    vision_embedding.get("cache_enabled", True)
+                ),
+                cache_path=str(
+                    vision_embedding.get("cache_path")
+                    or "./data/db/vision_embedding_cache.db"
+                ),
             ),
             page_retrieval=PageRetrievalSettings(
                 enabled=bool(page_retrieval.get("enabled", False)),
@@ -1158,7 +1327,7 @@ class Settings:
                 sparse_top_k=_require_int(retrieval, "sparse_top_k", "retrieval"),
                 fusion_top_k=_require_int(retrieval, "fusion_top_k", "retrieval"),
                 rrf_k=_require_int(retrieval, "rrf_k", "retrieval"),
-                sparse_backend=str(retrieval.get("sparse_backend", "json_bm25")),
+                sparse_backend=str(retrieval.get("sparse_backend", "sqlite_fts5")),
                 fts5=FTS5Settings(
                     db_path=str(
                         _optional_mapping(retrieval.get("fts5")).get(
@@ -1277,6 +1446,9 @@ class Settings:
                 metrics=[str(item) for item in _require_list(evaluation, "metrics", "evaluation")],
             ),
             observability=observability_settings,
+            bailian_free_tier=_parse_bailian_free_tier(
+                data.get("bailian_free_tier")
+            ),
             security=security_settings,
             ingestion=ingestion_settings,
             vision_llm=vision_llm_settings,
@@ -1305,6 +1477,17 @@ def validate_settings(settings: Settings) -> None:
         raise SettingsError("Missing required field: evaluation.provider")
     if not settings.observability.log_level:
         raise SettingsError("Missing required field: observability.log_level")
+    if (
+        settings.bailian_free_tier.enabled
+        and settings.bailian_free_tier.strict
+        and not any(
+            model.confirmed_free_tier_only
+            for model in settings.bailian_free_tier.text_generation.models
+        )
+    ):
+        raise SettingsError(
+            "Enabled strict free-tier routing requires a confirmed text_generation model"
+        )
     if settings.security.mode not in {"local-dev", "development", "production", "prod"}:
         raise SettingsError("security.mode must be local-dev or production")
     if settings.security.mode in {"production", "prod"}:

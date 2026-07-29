@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib.util
+import inspect
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -30,6 +31,7 @@ if importlib.util.find_spec("mcp") is None:
     sys.modules["mcp"] = fake_mcp
 
 from src.core.response.answer_generator import GeneratedAnswer
+from src.core.response.response_builder import MCPToolResponse
 from src.core.settings import (
     AnswerGenerationSettings,
     HallucinationGuardSettings,
@@ -40,9 +42,11 @@ from src.core.settings import (
 from src.core.types import RetrievalResult
 from src.mcp_server.tools import query_knowledge_hub as tool_module
 from src.mcp_server.tools.query_knowledge_hub import (
+    TOOL_NAME,
     TOOL_INPUT_SCHEMA,
     QueryKnowledgeHubConfig,
     QueryKnowledgeHubTool,
+    query_knowledge_hub_handler,
 )
 
 
@@ -110,11 +114,81 @@ def _tool(monkeypatch, results, answer_generator=None, min_score: float = 0.2):
 def test_schema_contains_mode_answer_style_and_language() -> None:
     props = TOOL_INPUT_SCHEMA["properties"]
 
+    assert TOOL_NAME == "query_knowledge_hub"
+    assert TOOL_INPUT_SCHEMA["type"] == "object"
+    assert TOOL_INPUT_SCHEMA["required"] == ["query"]
     assert props["mode"]["enum"] == ["contexts", "answer", "page"]
+    assert props["top_k"] == {
+        "type": "integer",
+        "description": "Maximum number of results to return.",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 20,
+    }
     assert "answer_style" in props
     assert "language" in props
     assert "include_sources" in props
     assert "include_citations" in props
+
+
+def test_handler_signature_remains_backward_compatible() -> None:
+    parameters = inspect.signature(query_knowledge_hub_handler).parameters
+
+    assert list(parameters) == [
+        "query",
+        "top_k",
+        "collection",
+        "mode",
+        "answer_style",
+        "language",
+        "include_sources",
+        "include_citations",
+        "context",
+        "authorization",
+    ]
+    assert parameters["top_k"].default == 5
+    assert parameters["collection"].default is None
+    assert parameters["mode"].default == "contexts"
+
+
+def test_error_response_keeps_machine_readable_metadata(monkeypatch) -> None:
+    tool = _tool(monkeypatch, [])
+
+    response = tool._build_error_response("broken query", "docs", "store unavailable")
+
+    assert response.is_empty is True
+    assert response.metadata == {
+        "query": "broken query",
+        "collection": "docs",
+        "error": "store unavailable",
+    }
+
+
+def test_handler_preserves_text_image_and_structured_content_blocks(monkeypatch) -> None:
+    image = tool_module.types.ImageContent(
+        type="image",
+        data="cG5n",
+        mimeType="image/png",
+    )
+    response = MCPToolResponse(
+        content="matched context",
+        metadata={"mode": "contexts"},
+        image_contents=[image],
+    )
+
+    class FakeTool:
+        async def execute(self, **_kwargs):
+            return response
+
+    monkeypatch.setattr(tool_module, "get_tool_instance", lambda: FakeTool())
+
+    result = asyncio.run(query_knowledge_hub_handler("diagram"))
+
+    assert [block.type for block in result.content] == ["text", "image", "text"]
+    assert result.content[0].text == "matched context"
+    assert result.content[1].mimeType == "image/png"
+    assert '"has_images": true' in result.content[2].text
+    assert result.isError is False
 
 
 def test_default_mode_is_contexts(monkeypatch) -> None:

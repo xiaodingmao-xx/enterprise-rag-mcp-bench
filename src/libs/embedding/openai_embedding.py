@@ -113,17 +113,15 @@ class OpenAIEmbedding(BaseEmbedding):
 
     def _resolve_max_batch_size(self, configured_value: Any) -> int:
         if configured_value is not None:
-            try:
-                parsed = int(configured_value)
-            except (TypeError, ValueError) as exc:
+            if type(configured_value) is not int:
                 raise ValueError(
                     f"embedding.max_batch_size must be a positive integer, got {configured_value!r}"
-                ) from exc
-            if parsed <= 0:
-                raise ValueError(
-                    f"embedding.max_batch_size must be a positive integer, got {parsed}"
                 )
-            return parsed
+            if configured_value <= 0:
+                raise ValueError(
+                    f"embedding.max_batch_size must be a positive integer, got {configured_value}"
+                )
+            return configured_value
 
         is_default_openai = (
             self.base_url.rstrip("/") == self.DEFAULT_BASE_URL.rstrip("/")

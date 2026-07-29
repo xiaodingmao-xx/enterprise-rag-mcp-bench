@@ -8,7 +8,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from src.core.types import Chunk
-from src.libs.embedding.multimodal import VisionEmbeddingFactory
+from src.ingestion.embedding.vision_embedding_cache import (
+    SQLiteVisionEmbeddingCache,
+)
+from src.libs.embedding.multimodal import VisionEmbeddingFactory, VisionEmbeddingResult
 from src.libs.vector_store.vector_store_factory import VectorStoreFactory
 
 logger = logging.getLogger(__name__)
@@ -33,11 +36,19 @@ class ImageEmbedder:
         image_storage: Any,
         embedding: Any,
         vector_store: Any,
+        cache: SQLiteVisionEmbeddingCache | None = None,
+        cache_provider: str | None = None,
+        cache_model: str | None = None,
+        cache_dimensions: int | None = None,
     ) -> None:
         self.collection = collection
         self.image_storage = image_storage
         self.embedding = embedding
         self.vector_store = vector_store
+        self.cache = cache
+        self.cache_provider = cache_provider
+        self.cache_model = cache_model
+        self.cache_dimensions = cache_dimensions
 
     @classmethod
     def from_settings(
@@ -60,11 +71,30 @@ class ImageEmbedder:
             settings,
             collection_name=f"{collection}__vision",
         )
+        cache = None
+        if getattr(settings.vision_embedding, "cache_enabled", True):
+            try:
+                cache = SQLiteVisionEmbeddingCache(
+                    getattr(
+                        settings.vision_embedding,
+                        "cache_path",
+                        "./data/db/vision_embedding_cache.db",
+                    )
+                )
+            except Exception:
+                logger.warning(
+                    "Vision embedding cache initialization failed; continuing uncached",
+                    exc_info=True,
+                )
         return cls(
             collection=collection,
             image_storage=image_storage,
             embedding=embedding,
             vector_store=vector_store,
+            cache=cache,
+            cache_provider=str(settings.vision_embedding.provider),
+            cache_model=str(settings.vision_embedding.model),
+            cache_dimensions=int(settings.vision_embedding.dimensions),
         )
 
     def embed_registered_images(
@@ -110,7 +140,7 @@ class ImageEmbedder:
             image_id = str(image.get("image_id") or "")
             image_path = str(image.get("file_path") or "")
             try:
-                result = self.embedding.embed_image(image_path)
+                result = self._embed_image(image_path)
             except Exception:
                 failed += 1
                 logger.warning(
@@ -174,6 +204,59 @@ class ImageEmbedder:
                 },
             )
         return summary
+
+    def _embed_image(self, image_path: str) -> VisionEmbeddingResult:
+        cached_vector = self._get_cached_vector(image_path)
+        if cached_vector is not None:
+            return VisionEmbeddingResult(
+                vector=cached_vector,
+                model=str(self.cache_model),
+                dimensions=len(cached_vector),
+            )
+
+        result = self.embedding.embed_image(image_path)
+        if (
+            self.cache is not None
+            and self.cache_provider is not None
+            and self.cache_model is not None
+        ):
+            try:
+                self.cache.set(
+                    image_path,
+                    provider=self.cache_provider,
+                    model=self.cache_model,
+                    vector=result.vector,
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to write vision embedding cache for %s",
+                    image_path,
+                    exc_info=True,
+                )
+        return result
+
+    def _get_cached_vector(self, image_path: str) -> list[float] | None:
+        if (
+            self.cache is None
+            or self.cache_provider is None
+            or self.cache_model is None
+            or self.cache_dimensions is None
+        ):
+            return None
+        try:
+            return self.cache.get(
+                image_path,
+                provider=self.cache_provider,
+                model=self.cache_model,
+                dimensions=self.cache_dimensions,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to read vision embedding cache for %s; calling provider",
+                image_path,
+                exc_info=True,
+            )
+            return None
 
     @staticmethod
     def _build_associations(
