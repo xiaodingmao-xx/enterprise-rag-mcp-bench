@@ -14,13 +14,13 @@
 - [x] ColPali 页面接口、LanceDB 多向量存储与确定性 MaxSim 合约测试。
 - [x] ffmpeg 关键帧、时间戳 ASR metadata、双路索引与视频片段回传。
 - [x] 5 秒确定性语音视频生成器与真实 ffmpeg 端到端测试。
-- [~] ViDoRe ColPali 2 条实测：缓存盘仅余 14.77 GB，低于 15 GB 门槛，且缺
-  `torch`、`transformers`、`colpali_engine`；下载前已安全阻断。
-- [~] `faster-whisper tiny` 真实 ASR：依赖已安装，但 Hugging Face 网络/证书访问
-  失败且本地无模型缓存；未把假转写冒充真实结果。
+- [x] ViDoRe ColPali 2 条实测：阿里云 2 核 CPU、`bfloat16` 真实推理完成，
+  Recall@5 与 nDCG@5 均为 1.0000。
+- [x] `faster-whisper tiny` 真实 ASR：阿里云 CPU `int8` 对 1 条样例完成，
+  返回 `[0.000s-2.000s] Architecture Diagram.` 并生成真实关键帧。
 - [x] MMDocRAG 公共 JSONL 真实流式读取并规范化 3 条。
-- [~] MMDocRAG 3 条媒体检索：官方只提供约 1.05 GB PDF 包和 2.23 GB 图片包，
-  无法仅取引用媒体；未下载大包，指标保持空白。
+- [~] MMDocRAG 3 条媒体检索：已用 HTTP Range 仅提取前 3 条关联的 15 张候选图，
+  后按用户要求跳过文档图片推理；不读取、不采用该任务指标。
 
 ## 百炼“免费额度用完即停”
 
@@ -48,9 +48,12 @@
 - [x] 显式启用 `query_rewrite.provider: llm` 时由 `LLMFactory` 创建 rewriter。
 - [x] 拆分 `query_knowledge_hub` 的 schema、格式化与响应处理职责；
   `search_by_image.py` 已降至 300 行以内。
-- [x] 完整离线测试：1852 passed、1 skipped、59 deselected。
+- [x] 完整离线测试：1854 passed、1 skipped、59 deselected。
+- [x] 用户要求停止视频测试后，补跑非视频离线回归：
+  1843 passed、1 skipped、70 deselected。
 - [x] Ruff correctness、`pip check`、差异检查与 Python 编译检查均通过。
-- [ ] 提交、推送、创建 Draft PR，并检查该提交 SHA 的 GitHub Actions。
+- [x] 已提交并推送至 Draft PR #2；提交 `0d8a467` 对应 GitHub Actions CI run #7
+  已完成且结论为 `success`。
 
 ## 验收约束
 

@@ -59,6 +59,8 @@ python -m pytest tests/unit/test_video_loader.py `
 真实 ASR 只作为手动小流量验收：对上述一个样例运行 `faster-whisper tiny`，检查转写中
 是否出现预期短语。它不是默认 CI 测试，也不会触发任何付费 API。
 
-2026-07-29 本机验收中，`faster-whisper` 已安装，但 Hugging Face 模型下载因当前
-网络/证书访问失败且本地无 `tiny` 缓存而被阻断；未把确定性假转写结果冒充真实 ASR
-结果。真实 ffmpeg、抽帧、时间戳注入、双路索引和片段回传测试均已通过。
+2026-07-29 本机验收曾因 Hugging Face 网络/证书访问失败而安全阻断。经用户批准后，
+在阿里云主机使用真实 `faster-whisper tiny`、CPU `int8` 对 1 条样例完成 ASR，
+转写结果为 `[0.000s-2.000s] Architecture Diagram.`；同时由真实 ffmpeg 生成
+时间戳为 0 的关键帧。该结果只证明模型下载、ASR、抽帧和时间戳链路可用，不代表
+语音识别基准成绩。确定性集成测试继续负责双路索引和片段回传的离线回归。
