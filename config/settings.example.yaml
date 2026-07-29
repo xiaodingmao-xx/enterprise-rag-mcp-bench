@@ -97,6 +97,8 @@ page_retrieval:
   provider: "colpali"
   model: "vidore/colqwen2.5-v0.2"
   device: "cpu"
+  # Use bfloat16 for constrained CPU smoke hosts; auto preserves float32 on CPU.
+  dtype: "auto"
   dpi: 150
   batch_size: 1
   top_k: 5

@@ -395,6 +395,7 @@ class PageRetrievalSettings:
     provider: str = "colpali"
     model: str = "vidore/colqwen2.5-v0.2"
     device: str = "cpu"
+    dtype: str = "auto"
     dpi: int = 150
     batch_size: int = 1
     top_k: int = 5
@@ -1278,10 +1279,11 @@ class Settings:
             page_retrieval=PageRetrievalSettings(
                 enabled=bool(page_retrieval.get("enabled", False)),
                 provider=str(page_retrieval.get("provider") or "colpali").lower(),
-                model=str(
-                    page_retrieval.get("model") or "vidore/colqwen2.5-v0.2"
-                ),
-                device=str(page_retrieval.get("device") or "cpu"),
+                  model=str(
+                      page_retrieval.get("model") or "vidore/colqwen2.5-v0.2"
+                  ),
+                  device=str(page_retrieval.get("device") or "cpu"),
+                  dtype=str(page_retrieval.get("dtype") or "auto").lower(),
                 dpi=_int_or_default(page_retrieval.get("dpi"), 150, 72),
                 batch_size=_int_or_default(
                     page_retrieval.get("batch_size"), 1, 1

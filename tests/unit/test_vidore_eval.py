@@ -4,11 +4,21 @@ import pytest
 
 from scripts.run_vidore_eval import (
     build_report,
+    parse_args,
     resource_preflight,
     sample_from_row,
     validate_limit,
     validate_provenance,
 )
+
+
+def test_vidore_cli_accepts_explicit_low_memory_dtype(monkeypatch):
+    monkeypatch.setattr(
+        "sys.argv",
+        ["run_vidore_eval.py", "--dtype", "bfloat16"],
+    )
+
+    assert parse_args().dtype == "bfloat16"
 
 
 def test_vidore_smoke_limit_requires_explicit_large_run():

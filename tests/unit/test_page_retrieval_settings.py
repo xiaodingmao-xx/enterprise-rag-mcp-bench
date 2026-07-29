@@ -19,6 +19,7 @@ def test_page_retrieval_parses_storage_and_runtime_limits() -> None:
         "provider": "colpali",
         "model": "vidore/colqwen2.5-v0.2",
         "device": "cuda:0",
+        "dtype": "bfloat16",
         "dpi": 180,
         "batch_size": 2,
         "top_k": 7,
@@ -32,6 +33,7 @@ def test_page_retrieval_parses_storage_and_runtime_limits() -> None:
     assert settings.page_retrieval.enabled is True
     assert settings.page_retrieval.model == "vidore/colqwen2.5-v0.2"
     assert settings.page_retrieval.device == "cuda:0"
+    assert settings.page_retrieval.dtype == "bfloat16"
     assert settings.page_retrieval.dpi == 180
     assert settings.page_retrieval.batch_size == 2
     assert settings.page_retrieval.top_k == 7

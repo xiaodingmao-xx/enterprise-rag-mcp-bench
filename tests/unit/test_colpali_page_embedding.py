@@ -1,4 +1,5 @@
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 
@@ -57,13 +58,14 @@ class FakeModel:
         )
 
 
-def _settings(enabled=True):
+def _settings(enabled=True, dtype="auto"):
     return SimpleNamespace(
         page_retrieval=SimpleNamespace(
             enabled=enabled,
             provider="colpali",
             model="vidore/colqwen2.5-v0.2",
             device="cpu",
+            dtype=dtype,
             batch_size=2,
         )
     )
@@ -102,3 +104,51 @@ def test_colpali_available_reports_missing_optional_runtime(monkeypatch):
         lambda name: None,
     )
     assert ColPaliPageEmbedding.available() is False
+
+
+def test_colpali_uses_configured_bfloat16_and_low_memory_loading(monkeypatch):
+    calls = {}
+    fake_torch = ModuleType("torch")
+    fake_torch.float32 = object()
+    fake_torch.float16 = object()
+    fake_torch.bfloat16 = object()
+
+    class FakeLoadedModel:
+        def to(self, device):
+            calls["device"] = device
+            return self
+
+        def eval(self):
+            calls["eval"] = True
+            return self
+
+    class FakeModelLoader:
+        @classmethod
+        def from_pretrained(cls, model_name, **kwargs):
+            calls["model_name"] = model_name
+            calls["model_kwargs"] = kwargs
+            return FakeLoadedModel()
+
+    class FakeProcessorLoader:
+        @classmethod
+        def from_pretrained(cls, model_name):
+            calls["processor_model_name"] = model_name
+            return FakeProcessor()
+
+    fake_package = ModuleType("colpali_engine")
+    fake_models = ModuleType("colpali_engine.models")
+    fake_models.ColQwen2_5 = FakeModelLoader
+    fake_models.ColQwen2_5_Processor = FakeProcessorLoader
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "colpali_engine", fake_package)
+    monkeypatch.setitem(sys.modules, "colpali_engine.models", fake_models)
+    monkeypatch.setattr(ColPaliPageEmbedding, "available", classmethod(lambda cls: True))
+
+    ColPaliPageEmbedding(_settings(dtype="bfloat16"))
+
+    assert calls["model_kwargs"] == {
+        "torch_dtype": fake_torch.bfloat16,
+        "low_cpu_mem_usage": True,
+    }
+    assert calls["device"] == "cpu"
+    assert calls["eval"] is True

@@ -27,6 +27,7 @@ class ColPaliPageEmbedding(BasePageEmbedding):
         config = settings.page_retrieval
         self.model_name = str(config.model)
         self.device = str(config.device)
+        self.dtype = str(getattr(config, "dtype", "auto")).lower()
         self.batch_size = int(config.batch_size)
         self._torch = None
         if model is None or processor is None:
@@ -51,10 +52,24 @@ class ColPaliPageEmbedding(BasePageEmbedding):
         from colpali_engine.models import ColQwen2_5, ColQwen2_5_Processor
 
         self._torch = torch
-        dtype = torch.float32 if self.device == "cpu" else torch.bfloat16
+        dtype_by_name = {
+            "float32": torch.float32,
+            "float16": torch.float16,
+            "bfloat16": torch.bfloat16,
+        }
+        if self.dtype == "auto":
+            dtype = torch.float32 if self.device == "cpu" else torch.bfloat16
+        else:
+            try:
+                dtype = dtype_by_name[self.dtype]
+            except KeyError as exc:
+                raise ValueError(
+                    "page_retrieval.dtype must be auto, float32, float16, or bfloat16"
+                ) from exc
         model = ColQwen2_5.from_pretrained(
             self.model_name,
             torch_dtype=dtype,
+            low_cpu_mem_usage=True,
         )
         model = model.to(self.device).eval()
         processor = ColQwen2_5_Processor.from_pretrained(self.model_name)

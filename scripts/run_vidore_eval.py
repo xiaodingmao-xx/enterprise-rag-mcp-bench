@@ -33,6 +33,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--model")
     parser.add_argument("--device")
+    parser.add_argument("--dtype")
     parser.add_argument(
         "--cache-dir",
         default="data/benchmarks/vidore_smoke/model_cache",
@@ -204,6 +205,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         enabled=True,
         model=args.model or settings.page_retrieval.model,
         device=args.device or settings.page_retrieval.device,
+        dtype=args.dtype or settings.page_retrieval.dtype,
     )
     settings = replace(settings, page_retrieval=page_config)
     provider_name, model_name = validate_provenance(
