@@ -23,7 +23,13 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from src.core.types import ProcessedQuery, RetrievalResult
 from src.core.query_engine.retrieval_filter import RetrievalFilter, validate_retrieval_filter
-from src.core.query_engine.query_rewriter import NoopQueryRewriter, QueryRewriter, RuleBasedQueryRewriter
+from src.core.query_engine.query_rewriter import (
+    LLMQueryRewriter,
+    NoopQueryRewriter,
+    QueryRewriter,
+    RuleBasedQueryRewriter,
+    build_llm_rewrite_fn,
+)
 from src.core.query_engine.score_booster import ScoreBooster, ScoreBoostConfig
 from src.observability.redaction import redact_text
 from src.security.acl_filter import ACLFilter
@@ -34,6 +40,7 @@ if TYPE_CHECKING:
     from src.core.query_engine.fusion import RRFFusion
     from src.core.query_engine.query_processor import QueryProcessor
     from src.core.query_engine.sparse_retriever import SparseRetriever
+    from src.core.query_engine.vision_retriever import VisionRetriever
     from src.core.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -78,9 +85,12 @@ class HybridSearchConfig:
     """
     dense_top_k: int = 20
     sparse_top_k: int = 20
+    vision_top_k: int = 20
     fusion_top_k: int = 10
     enable_dense: bool = True
     enable_sparse: bool = True
+    enable_vision: bool = False
+    vision_weight: float = 0.5
     parallel_retrieval: bool = True
     metadata_filter_post: bool = True
 
@@ -101,8 +111,10 @@ class HybridSearchResult:
     results: List[RetrievalResult] = field(default_factory=list)
     dense_results: Optional[List[RetrievalResult]] = None
     sparse_results: Optional[List[RetrievalResult]] = None
+    vision_results: Optional[List[RetrievalResult]] = None
     dense_error: Optional[str] = None
     sparse_error: Optional[str] = None
+    vision_error: Optional[str] = None
     used_fallback: bool = False
     processed_query: Optional[ProcessedQuery] = None
 
@@ -148,6 +160,7 @@ class HybridSearch:
         query_processor: Optional[QueryProcessor] = None,
         dense_retriever: Optional[DenseRetriever] = None,
         sparse_retriever: Optional[SparseRetriever] = None,
+        vision_retriever: Optional[VisionRetriever] = None,
         fusion: Optional[RRFFusion] = None,
         config: Optional[HybridSearchConfig] = None,
         query_rewriter: Optional[QueryRewriter] = None,
@@ -171,6 +184,7 @@ class HybridSearch:
         self.query_processor = query_processor
         self.dense_retriever = dense_retriever
         self.sparse_retriever = sparse_retriever
+        self.vision_retriever = vision_retriever
         self.fusion = fusion
         self.settings = settings
         
@@ -182,6 +196,7 @@ class HybridSearch:
         logger.info(
             f"HybridSearch initialized: dense={self.dense_retriever is not None}, "
             f"sparse={self.sparse_retriever is not None}, "
+            f"vision={self.vision_retriever is not None}, "
             f"config={self.config}"
         )
     
@@ -204,9 +219,24 @@ class HybridSearch:
         return HybridSearchConfig(
             dense_top_k=getattr(retrieval_config, 'dense_top_k', 20),
             sparse_top_k=getattr(retrieval_config, 'sparse_top_k', 20),
+            vision_top_k=getattr(
+                getattr(settings, "vision_embedding", None),
+                "retrieval_top_k",
+                20,
+            ),
             fusion_top_k=getattr(retrieval_config, 'fusion_top_k', 10),
             enable_dense=True,
             enable_sparse=True,
+            enable_vision=bool(
+                getattr(getattr(settings, "vision_embedding", None), "enabled", False)
+            ),
+            vision_weight=float(
+                getattr(
+                    getattr(settings, "vision_embedding", None),
+                    "retrieval_weight",
+                    0.5,
+                )
+            ),
             parallel_retrieval=True,
             metadata_filter_post=True,
         )
@@ -267,14 +297,14 @@ class HybridSearch:
             trace.record_stage("query_rewrite", rewrite_result.__dict__, elapsed_ms=rewrite_result.latency_ms)
 
         # Step 1: Process query
-        _t0 = time.monotonic()
+        _t0 = time.perf_counter()
         generated_queries = list(dict.fromkeys(rewrite_result.generated_queries or [effective_query]))
         # Keep dense retrieval single-query for cost control, while allowing
         # sparse token extraction to benefit from simple multi-query expansion.
         processed_query = self._process_query(" ".join(generated_queries))
         processed_query.original_query = effective_query
         processed_query.expanded_terms = generated_queries[1:]
-        _elapsed = (time.monotonic() - _t0) * 1000.0
+        _elapsed = (time.perf_counter() - _t0) * 1000.0
         if trace is not None:
             trace.record_stage("query_processing", {
                 "method": "query_processor",
@@ -296,6 +326,11 @@ class HybridSearch:
             filters=merged_filters,
             trace=trace,
         )
+        vision_results, vision_error = self._run_vision_retrieval(
+            query=processed_query.original_query,
+            filters=merged_filters,
+            trace=trace,
+        )
 
         # Tenant is applied in the dense backend where supported; user/role/
         # department ACLs are enforced here before fusion and reranking.
@@ -307,8 +342,12 @@ class HybridSearch:
             sparse_acl = acl_filter.filter_results(
                 sparse_results or [], request_context, overfetch_limit=self.config.sparse_top_k
             )
+            vision_acl = acl_filter.filter_results(
+                vision_results or [], request_context, overfetch_limit=self.config.vision_top_k
+            )
             dense_results = dense_acl.results
             sparse_results = sparse_acl.results
+            vision_results = vision_acl.results
             if trace is not None:
                 trace.record_stage("acl_filter", {
                     "method": "tenant_pre_filter_plus_acl_post_filter",
@@ -316,35 +355,42 @@ class HybridSearch:
                     "dense_allowed": dense_acl.filtered_count,
                     "sparse_input": sparse_acl.input_count,
                     "sparse_allowed": sparse_acl.filtered_count,
+                    "vision_input": vision_acl.input_count,
+                    "vision_allowed": vision_acl.filtered_count,
                     "post_filter": True,
-                    "potential_recall_loss": dense_acl.potential_recall_loss or sparse_acl.potential_recall_loss,
+                    "potential_recall_loss": (
+                        dense_acl.potential_recall_loss
+                        or sparse_acl.potential_recall_loss
+                        or vision_acl.potential_recall_loss
+                    ),
                 })
 
         if retrieval_filter is not None:
             dense_results = [result for result in (dense_results or []) if retrieval_filter.matches(result.metadata)]
             sparse_results = [result for result in (sparse_results or []) if retrieval_filter.matches(result.metadata)]
+            vision_results = [result for result in (vision_results or []) if retrieval_filter.matches(result.metadata)]
 
         # Step 3: Handle fallback scenarios
-        used_fallback = False
-        if dense_error and sparse_error:
+        enabled_vision = self.config.enable_vision and self.vision_retriever is not None
+        used_fallback = bool(dense_error or sparse_error or (enabled_vision and vision_error))
+        if dense_error and sparse_error and (not enabled_vision or vision_error):
+            if not enabled_vision:
+                raise RuntimeError(
+                    "Both retrieval paths failed. "
+                    f"Dense error: {dense_error}. Sparse error: {sparse_error}"
+                )
             raise RuntimeError(
-                f"Both retrieval paths failed. "
-                f"Dense error: {dense_error}. Sparse error: {sparse_error}"
+                "All configured retrieval paths failed. "
+                f"Dense error: {dense_error}. Sparse error: {sparse_error}. "
+                f"Vision error: {vision_error}"
             )
-        if dense_error:
-            logger.warning(f"Dense retrieval failed, using sparse only: {dense_error}")
-            used_fallback = True
-            fused_results = sparse_results or []
-        elif sparse_error:
-            logger.warning(f"Sparse retrieval failed, using dense only: {sparse_error}")
-            used_fallback = True
-            fused_results = dense_results or []
-        elif not dense_results and not sparse_results:
+        if not dense_results and not sparse_results and not vision_results:
             fused_results = []
         else:
             fused_results = self._fuse_results(
                 dense_results=dense_results or [],
                 sparse_results=sparse_results or [],
+                vision_results=vision_results or [],
                 top_k=effective_top_k,
                 trace=trace,
             )
@@ -364,8 +410,10 @@ class HybridSearch:
                 results=final_results,
                 dense_results=dense_results,
                 sparse_results=sparse_results,
+                vision_results=vision_results,
                 dense_error=dense_error,
                 sparse_error=sparse_error,
+                vision_error=vision_error,
                 used_fallback=used_fallback,
                 processed_query=processed_query,
             )
@@ -375,11 +423,28 @@ class HybridSearch:
     def _build_query_rewriter(settings: Optional[Settings]) -> QueryRewriter:
         retrieval = getattr(settings, "retrieval", None) if settings is not None else None
         config = getattr(retrieval, "query_rewrite", {}) or {}
-        if isinstance(config, dict) and config.get("enabled") and config.get("provider") == "rule_based":
+        if not isinstance(config, dict) or config.get("enabled") is not True:
+            return NoopQueryRewriter()
+
+        provider = str(config.get("provider", "noop")).strip().lower()
+        if provider == "rule_based":
             return RuleBasedQueryRewriter(
                 synonyms=config.get("synonyms", {}),
                 abbreviations=config.get("abbreviations", {}),
                 max_generated_queries=config.get("max_generated_queries", 3),
+            )
+        if provider == "llm" and settings is not None:
+            from src.libs.llm.llm_factory import LLMFactory
+
+            token_budget = int(config.get("token_budget", 512))
+            llm = LLMFactory.create(settings)
+            return LLMQueryRewriter(
+                rewrite_fn=build_llm_rewrite_fn(
+                    llm,
+                    token_budget=token_budget,
+                ),
+                timeout_seconds=float(config.get("timeout_seconds", 3.0)),
+                token_budget=token_budget,
             )
         return NoopQueryRewriter()
 
@@ -592,14 +657,14 @@ class HybridSearch:
             return None, "Dense retriever not configured"
         
         try:
-            _t0 = time.monotonic()
+            _t0 = time.perf_counter()
             results = self.dense_retriever.retrieve(
                 query=query,
                 top_k=self.config.dense_top_k,
                 filters=filters,
                 trace=trace,
             )
-            _elapsed = (time.monotonic() - _t0) * 1000.0
+            _elapsed = (time.perf_counter() - _t0) * 1000.0
             if trace is not None:
                 trace.record_stage("dense_retrieval", {
                     "method": "dense",
@@ -646,7 +711,7 @@ class HybridSearch:
             # Extract collection from filters if present
             collection = filters.get('collection') if filters else None
             
-            _t0 = time.monotonic()
+            _t0 = time.perf_counter()
             try:
                 results = self.sparse_retriever.retrieve(
                     keywords=keywords,
@@ -664,7 +729,7 @@ class HybridSearch:
                     collection=collection,
                     trace=trace,
                 )
-            _elapsed = (time.monotonic() - _t0) * 1000.0
+            _elapsed = (time.perf_counter() - _t0) * 1000.0
             if trace is not None:
                 trace.record_stage("sparse_retrieval", {
                     "method": "bm25",
@@ -678,11 +743,56 @@ class HybridSearch:
             error_msg = f"Sparse retrieval error: {e}"
             logger.error(error_msg)
             return None, error_msg
+
+    def _run_vision_retrieval(
+        self,
+        query: str,
+        filters: Optional[Dict[str, Any]],
+        trace: Optional[Any],
+    ) -> Tuple[Optional[List[RetrievalResult]], Optional[str]]:
+        """Run the optional joint text-image retrieval route."""
+        if not self.config.enable_vision or self.vision_retriever is None:
+            return None, None
+        try:
+            _t0 = time.perf_counter()
+            results = self.vision_retriever.retrieve(
+                query_text=query,
+                top_k=self.config.vision_top_k,
+                filters=filters,
+                trace=trace,
+            )
+            _elapsed = (time.perf_counter() - _t0) * 1000.0
+            if trace is not None:
+                trace.record_stage(
+                    "vision_retrieval",
+                    {
+                        "method": "joint_embedding",
+                        "top_k": self.config.vision_top_k,
+                        "result_count": len(results),
+                        "chunks": _snapshot_results(results),
+                    },
+                    elapsed_ms=_elapsed,
+                )
+            return results, None
+        except Exception as exc:
+            error_msg = f"Vision retrieval error: {exc}"
+            logger.error(error_msg)
+            if trace is not None:
+                trace.record_stage(
+                    "vision_retrieval",
+                    {
+                        "method": "joint_embedding",
+                        "error": error_msg,
+                        "result_count": 0,
+                    },
+                )
+            return None, error_msg
     
     def _fuse_results(
         self,
         dense_results: List[RetrievalResult],
         sparse_results: List[RetrievalResult],
+        vision_results: List[RetrievalResult],
         top_k: int,
         trace: Optional[Any],
     ) -> List[RetrievalResult]:
@@ -700,14 +810,55 @@ class HybridSearch:
         if self.fusion is None:
             # Fallback: interleave results (simple round-robin)
             logger.warning("No fusion configured, using simple interleave")
-            return self._interleave_results(dense_results, sparse_results, top_k)
+            interleaved = self._interleave_results(
+                dense_results,
+                sparse_results,
+                top_k,
+            )
+            seen = {result.chunk_id for result in interleaved}
+            for result in vision_results:
+                if result.chunk_id not in seen and len(interleaved) < top_k:
+                    interleaved.append(result)
+                    seen.add(result.chunk_id)
+            return interleaved
         
-        # Build ranking lists for RRF
-        ranking_lists = []
+        # Preserve the legacy two-route fusion contract when vision is absent.
+        # Several integrations provide a compatible ``fuse`` implementation
+        # without the newer weighted extension.
+        if not vision_results and dense_results and sparse_results:
+            _t0 = time.perf_counter()
+            fused = self.fusion.fuse(
+                ranking_lists=[dense_results, sparse_results],
+                top_k=top_k,
+                trace=trace,
+            )
+            if trace is not None:
+                trace.record_stage(
+                    "fusion",
+                    {
+                        "method": "rrf",
+                        "input_lists": 2,
+                        "weights": [1.0, 1.0],
+                        "top_k": top_k,
+                        "result_count": len(fused),
+                        "chunks": _snapshot_results(fused),
+                    },
+                    elapsed_ms=(time.perf_counter() - _t0) * 1000.0,
+                )
+            return fused
+
+        # Build ranking lists for weighted three-route RRF.
+        ranking_lists: List[List[RetrievalResult]] = []
+        weights: List[float] = []
         if dense_results:
             ranking_lists.append(dense_results)
+            weights.append(1.0)
         if sparse_results:
             ranking_lists.append(sparse_results)
+            weights.append(1.0)
+        if vision_results:
+            ranking_lists.append(vision_results)
+            weights.append(self.config.vision_weight)
         
         if not ranking_lists:
             return []
@@ -716,17 +867,19 @@ class HybridSearch:
             # Only one source, no fusion needed
             return ranking_lists[0][:top_k]
         
-        _t0 = time.monotonic()
-        fused = self.fusion.fuse(
+        _t0 = time.perf_counter()
+        fused = self.fusion.fuse_with_weights(
             ranking_lists=ranking_lists,
+            weights=weights,
             top_k=top_k,
             trace=trace,
         )
-        _elapsed = (time.monotonic() - _t0) * 1000.0
+        _elapsed = (time.perf_counter() - _t0) * 1000.0
         if trace is not None:
             trace.record_stage("fusion", {
                 "method": "rrf",
                 "input_lists": len(ranking_lists),
+                "weights": weights,
                 "top_k": top_k,
                 "result_count": len(fused),
                 "chunks": _snapshot_results(fused),
@@ -852,7 +1005,9 @@ def create_hybrid_search(
     query_processor: Optional[QueryProcessor] = None,
     dense_retriever: Optional[DenseRetriever] = None,
     sparse_retriever: Optional[SparseRetriever] = None,
+    vision_retriever: Optional[VisionRetriever] = None,
     fusion: Optional[RRFFusion] = None,
+    collection: Optional[str] = None,
 ) -> HybridSearch:
     """Factory function to create HybridSearch with default components.
     
@@ -886,11 +1041,27 @@ def create_hybrid_search(
             if retrieval_config is not None:
                 rrf_k = getattr(retrieval_config, 'rrf_k', 60)
         fusion = RRFFusion(k=rrf_k)
+
+    if (
+        vision_retriever is None
+        and settings is not None
+        and bool(getattr(getattr(settings, "vision_embedding", None), "enabled", False))
+    ):
+        from src.core.query_engine.vision_retriever import VisionRetriever
+
+        target_collection = collection or str(
+            getattr(getattr(settings, "vector_store", None), "collection_name", "default")
+        )
+        vision_retriever = VisionRetriever.from_settings(
+            settings,
+            collection=target_collection,
+        )
     
     return HybridSearch(
         settings=settings,
         query_processor=query_processor,
         dense_retriever=dense_retriever,
         sparse_retriever=sparse_retriever,
+        vision_retriever=vision_retriever,
         fusion=fusion,
     )

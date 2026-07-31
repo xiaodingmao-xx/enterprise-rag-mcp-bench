@@ -9,6 +9,8 @@ This module tests the complete reranking flow with actual Azure OpenAI calls:
 """
 
 import pytest
+
+pytestmark = pytest.mark.llm  # real API calls / real pipeline; excluded by default via -m "not llm"
 from typing import List
 
 from src.core.query_engine.reranker import CoreReranker, RerankConfig, RerankResult

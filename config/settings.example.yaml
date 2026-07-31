@@ -19,6 +19,47 @@ llm:
   # extra_body:
   #   enable_thinking: false
 
+# Strict free-tier routing is opt-in. Confirm a model only after enabling
+# "stop when free quota is exhausted" for that model in the Bailian console.
+bailian_free_tier:
+  enabled: false
+  strict: true
+  base_url: "${BAILIAN_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}"
+  api_key: "${DASHSCOPE_API_KEY:-}"
+  exhausted_state_path: "./data/db/bailian_free_tier_state.json"
+  capabilities:
+    text_generation:
+      - model: "qwen3.7-max-2026-05-20"
+        expires_at: "2026-08-20T23:59:59+08:00"
+        confirmed_free_tier_only: false
+      - model: "qwen3.7-max-2026-05-17"
+        expires_at: "2026-08-24T23:59:59+08:00"
+        confirmed_free_tier_only: false
+      - model: "qwen3.7-max-preview"
+        expires_at: "2026-08-24T23:59:59+08:00"
+        confirmed_free_tier_only: false
+      - model: "qwen3.7-plus-2026-05-26"
+        expires_at: "2026-09-01T23:59:59+08:00"
+        confirmed_free_tier_only: false
+      - model: "qwen3.7-max-2026-06-08"
+        expires_at: "2026-09-08T23:59:59+08:00"
+        confirmed_free_tier_only: false
+      - model: "kimi-k2.7-code"
+        expires_at: "2026-09-14T23:59:59+08:00"
+        confirmed_free_tier_only: false
+      - model: "glm-5.2"
+        expires_at: "2026-09-15T23:59:59+08:00"
+        confirmed_free_tier_only: false
+    ocr:
+      - model: "qwen3.5-ocr"
+        expires_at: "2026-09-14T23:59:59+08:00"
+        confirmed_free_tier_only: false
+    text_embedding:
+      - model: "qwen3.7-text-embedding"
+        expires_at: "2026-10-13T23:59:59+08:00"
+        confirmed_free_tier_only: false
+        dimensions: 1024
+
 embedding:
   provider: "openai"  # Options: openai, azure, ollama
   model: "text-embedding-3-small"
@@ -26,6 +67,54 @@ embedding:
   max_batch_size: 10  # Keep 10 for OpenAI-compatible gateways with stricter batch limits.
   base_url: "${EMBEDDING_BASE_URL:-https://api.openai.com/v1}"
   api_key: "${EMBEDDING_API_KEY:-}"
+
+# Optional joint text-image vector space. Disabled means no model load or API call.
+# `multimodal-embedding-v1` uses fixed 1024-dimensional vectors and accepts local
+# JPG/PNG/BMP images as Base64. Set provider to `local` and model to a compatible
+# sentence-transformers model such as `jinaai/jina-clip-v2` for self-hosted inference.
+vision_embedding:
+  enabled: false
+  provider: "dashscope"  # Options: dashscope, local, none
+  model: "multimodal-embedding-v1"
+  dimensions: 1024
+  batch_size: 8
+  timeout_seconds: 30
+  max_retries: 2
+  retrieval_top_k: 20
+  retrieval_weight: 0.5
+  max_image_bytes: 3145728  # multimodal-embedding-v1 limit: 3 MiB per image
+  base_url: "${VISION_EMBEDDING_BASE_URL:-https://dashscope.aliyuncs.com/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding}"
+  api_key: "${DASHSCOPE_API_KEY:-}"
+  device: "cpu"
+  cache_enabled: true
+  cache_path: "./data/db/vision_embedding_cache.db"
+
+# Optional OCR-free page retrieval. ColPali page vectors are multi-vector:
+# roughly 768-1030 patches x 128 dimensions, or about 0.4-0.6 MiB per page
+# before storage overhead. Keep disabled unless the page index is needed.
+page_retrieval:
+  enabled: false
+  provider: "colpali"
+  model: "vidore/colqwen2.5-v0.2"
+  device: "cpu"
+  # Use bfloat16 for constrained CPU smoke hosts; auto preserves float32 on CPU.
+  dtype: "auto"
+  dpi: 150
+  batch_size: 1
+  top_k: 5
+  max_pages: 1000
+  storage_path: "./data/db/lancedb"
+  page_image_dir: "./data/db/page_images"
+
+# Video stays opt-in because ffmpeg and faster-whisper are optional runtimes.
+video_ingestion:
+  enabled: false
+  frame_interval_seconds: 10
+  asr_model: "small"
+  device: "cpu"
+  compute_type: "int8"
+  max_duration_minutes: 60
+  output_dir: "./data/db/video_frames"
 
 vision_llm:
   enabled: false
@@ -266,6 +355,11 @@ ingestion:
     job_db_path: "./data/db/ingestion_jobs.db"
     upload_dir: "./data/uploads/ingestion"
     storage_lock_scope: "collection"
+    # Jobs left "running" by a killed process are failed at startup once
+    # their row has gone this long without a progress update. Keep it well
+    # above the slowest single-document ingest: another live process may
+    # share this database and must not have its work reclaimed.
+    stale_job_timeout_seconds: 1800
   task_queue:
     backend: "sqlite"
     db_path: "./data/db/ingestion_tasks.db"
@@ -282,6 +376,7 @@ ingestion:
       ocr:
         enabled: false
         engine: "tesseract"
+        backend: "tesseract"  # Use bailian_free_tier only after console confirmation.
         languages: ["chi_sim", "eng"]
         min_text_density: 20
         min_ocr_confidence: 0.60

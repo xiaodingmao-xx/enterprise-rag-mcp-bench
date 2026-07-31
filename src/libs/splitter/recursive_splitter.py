@@ -39,10 +39,18 @@ class RecursiveSplitter(BaseSplitter):
         ImportError: If langchain-text-splitters package is not installed.
     """
     
+    # CJK marks come before the ASCII ones because they need no trailing space:
+    # Chinese prose contains neither spaces nor ". " sequences, so a list of
+    # space-suffixed separators alone degrades straight to character-level cuts.
     DEFAULT_SEPARATORS = [
         "\n\n",  # Double newline (paragraphs)
         "\n",    # Single newline
-        ". ",    # Sentence endings
+        "。",    # CJK sentence endings
+        "！",
+        "？",
+        "；",    # CJK clause boundaries
+        "，",
+        ". ",    # ASCII sentence endings
         "! ",
         "? ",
         "; ",
@@ -106,6 +114,11 @@ class RecursiveSplitter(BaseSplitter):
         
         self.separators = separators if separators is not None else self.DEFAULT_SEPARATORS
         
+        # keep_separator="end" leaves the sentence mark on the sentence it
+        # terminates; the default ("start") would prepend it to the next chunk,
+        # so every chunk after the first would open with a stray "。" / ".".
+        kwargs.setdefault("keep_separator", "end")
+
         # Initialize LangChain splitter
         self._splitter = RecursiveCharacterTextSplitter(
             chunk_size=self.chunk_size,

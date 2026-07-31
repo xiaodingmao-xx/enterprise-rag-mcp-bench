@@ -45,7 +45,7 @@ class LruTtlCache(Generic[K, V]):
         self._evictions = 0
 
     def get(self, key: K) -> Optional[V]:
-        now = time.monotonic()
+        now = time.perf_counter()
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
@@ -63,7 +63,7 @@ class LruTtlCache(Generic[K, V]):
             return copy.deepcopy(value)
 
     def set(self, key: K, value: V) -> None:
-        expires_at = time.monotonic() + self.ttl_seconds
+        expires_at = time.perf_counter() + self.ttl_seconds
         with self._lock:
             self._entries[key] = (expires_at, copy.deepcopy(value))
             self._entries.move_to_end(key)

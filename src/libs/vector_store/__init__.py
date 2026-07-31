@@ -21,10 +21,16 @@ except ImportError:
 from src.libs.vector_store.qdrant_store import QdrantStore
 from src.libs.vector_store.opensearch_store import OpenSearchStore
 from src.libs.vector_store.pgvector_store import PgVectorStore
+try:
+    from src.libs.vector_store.lancedb_store import LanceDBStore
+except ImportError:
+    LanceDBStore = None  # type: ignore[assignment,misc]
 
 VectorStoreFactory.register_provider("qdrant", QdrantStore)
 VectorStoreFactory.register_provider("opensearch", OpenSearchStore)
 VectorStoreFactory.register_provider("pgvector", PgVectorStore)
+if LanceDBStore is not None:
+    VectorStoreFactory.register_provider("lancedb", LanceDBStore)
 
 __all__ = [
     'BaseVectorStore',
@@ -33,4 +39,5 @@ __all__ = [
     'QdrantStore',
     'OpenSearchStore',
     'PgVectorStore',
+    'LanceDBStore',
 ]

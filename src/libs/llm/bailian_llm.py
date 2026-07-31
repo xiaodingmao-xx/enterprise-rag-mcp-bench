@@ -8,17 +8,18 @@ request implementation.
 from __future__ import annotations
 
 import os
-from typing import Any, List, Optional
+from typing import Any
 
 from src.libs.llm.base_llm import ChatResponse, Message
 from src.libs.llm.openai_llm import OpenAILLM, OpenAILLMError
+from src.libs.model_routing import ProviderCallError
 
 
 class BailianLLMError(OpenAILLMError):
     """Raised when Alibaba Cloud Bailian API call fails."""
 
 
-def _optional_str(value: Any) -> Optional[str]:
+def _optional_str(value: Any) -> str | None:
     """Return stripped string values, treating blank strings as missing."""
     if isinstance(value, str):
         value = value.strip()
@@ -39,8 +40,8 @@ class BailianLLM(OpenAILLM):
     def __init__(
         self,
         settings: Any,
-        api_key: Optional[str] = None,
-        base_url: Optional[str] = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize the Bailian LLM provider.
@@ -85,15 +86,97 @@ class BailianLLM(OpenAILLM):
 
     def chat(
         self,
-        messages: List[Message],
-        trace: Optional[Any] = None,
+        messages: list[Message],
+        trace: Any | None = None,
         **kwargs: Any,
     ) -> ChatResponse:
         """Generate a chat completion using Alibaba Cloud Bailian."""
         try:
             return super().chat(messages=messages, trace=trace, **kwargs)
         except OpenAILLMError as e:
+            if isinstance(e.__cause__, ProviderCallError):
+                raise e.__cause__
             if isinstance(e, BailianLLMError):
                 raise
             message = str(e).replace("[OpenAI]", "[Bailian]")
             raise BailianLLMError(message) from e
+
+    def _call_api(
+        self,
+        messages: list[dict[str, str]],
+        model: str,
+        temperature: float,
+        max_tokens: int,
+    ) -> dict[str, Any]:
+        """Call Bailian and preserve provider error codes for strict routing."""
+        import httpx
+
+        url = f"{self.base_url.rstrip('/')}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        extra_body = self._extra_config.get("extra_body")
+        if isinstance(extra_body, dict):
+            payload.update(
+                {
+                    key: value
+                    for key, value in extra_body.items()
+                    if key not in {"model", "messages"}
+                }
+            )
+
+        try:
+            with httpx.Client(timeout=60.0) as client:
+                response = client.post(url, json=payload, headers=headers)
+                if response.status_code == 200:
+                    return response.json()
+
+                error_code = self._extract_error_code(response)
+                if error_code:
+                    raise ProviderCallError(
+                        status_code=response.status_code,
+                        error_code=error_code,
+                        safe_message=(
+                            "Bailian provider request failed "
+                            f"(HTTP {response.status_code}, code {error_code})"
+                        ),
+                    )
+
+                raise BailianLLMError(
+                    "[Bailian] API error "
+                    f"(HTTP {response.status_code})"
+                )
+        except httpx.TimeoutException as e:
+            raise BailianLLMError(
+                "[Bailian] Request timed out after 60 seconds"
+            ) from e
+        except httpx.RequestError as e:
+            raise BailianLLMError(
+                f"[Bailian] Connection failed: {type(e).__name__}"
+            ) from e
+
+    @staticmethod
+    def _extract_error_code(response: Any) -> str | None:
+        """Return a structured provider code without exposing response content."""
+        try:
+            payload = response.json()
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        error_code = payload.get("code")
+        if isinstance(error_code, str) and error_code.strip():
+            return error_code.strip()
+        nested_error = payload.get("error")
+        if isinstance(nested_error, dict):
+            error_code = nested_error.get("code")
+            if isinstance(error_code, str) and error_code.strip():
+                return error_code.strip()
+        return None

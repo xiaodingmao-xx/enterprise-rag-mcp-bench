@@ -6,7 +6,12 @@ import hashlib
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol
+
+from src.libs.llm.base_llm import Message
+
+if TYPE_CHECKING:
+    from src.libs.llm.base_llm import BaseLLM
 
 
 @dataclass
@@ -30,6 +35,33 @@ class QueryRewriter(Protocol):
         ...
 
 
+def build_llm_rewrite_fn(
+    llm: BaseLLM,
+    *,
+    token_budget: int,
+) -> Callable[[str], str]:
+    """Adapt a configured LLM provider to the query rewriter callable."""
+
+    def rewrite(query: str) -> str:
+        response = llm.chat(
+            [
+                Message(
+                    role="system",
+                    content=(
+                        "Rewrite the user's search query for retrieval. "
+                        "Return only the rewritten query."
+                    ),
+                ),
+                Message(role="user", content=query),
+            ],
+            temperature=0.0,
+            max_tokens=token_budget,
+        )
+        return response.content.strip() or query
+
+    return rewrite
+
+
 class NoopQueryRewriter:
     def rewrite(self, query: str, context: QueryRewriteContext | None = None) -> QueryRewriteResult:
         return QueryRewriteResult(query, query, [query], "noop")
@@ -42,7 +74,7 @@ class RuleBasedQueryRewriter:
         self.max_generated_queries = max(1, int(max_generated_queries))
 
     def rewrite(self, query: str, context: QueryRewriteContext | None = None) -> QueryRewriteResult:
-        started = time.monotonic()
+        started = time.perf_counter()
         expanded = query
         for key, value in self.abbreviations.items():
             expanded = expanded.replace(key, f"{key} {value}")
@@ -53,7 +85,7 @@ class RuleBasedQueryRewriter:
         if expanded != query:
             variants.append(expanded)
         variants = list(dict.fromkeys(variants))[: self.max_generated_queries]
-        return QueryRewriteResult(query, expanded, variants, "rule_based", latency_ms=(time.monotonic() - started) * 1000.0)
+        return QueryRewriteResult(query, expanded, variants, "rule_based", latency_ms=(time.perf_counter() - started) * 1000.0)
 
 
 class LLMQueryRewriter:
@@ -75,7 +107,7 @@ class LLMQueryRewriter:
             result.error_message = "LLM rewrite function is not configured"
             return result
         prompt = query[: max(1, self.token_budget) * 4]
-        started = time.monotonic()
+        started = time.perf_counter()
         executor = ThreadPoolExecutor(max_workers=1)
         try:
             future = executor.submit(self.rewrite_fn, prompt)
@@ -90,7 +122,7 @@ class LLMQueryRewriter:
                 rewritten,
                 list(dict.fromkeys([query, rewritten])),
                 "llm",
-                latency_ms=(time.monotonic() - started) * 1000.0,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
             )
             if self.cache_enabled:
                 self.cache[key] = result
@@ -99,13 +131,13 @@ class LLMQueryRewriter:
             result = self.fallback.rewrite(query, context)
             result.fallback_used = True
             result.error_message = "timeout"
-            result.latency_ms = (time.monotonic() - started) * 1000.0
+            result.latency_ms = (time.perf_counter() - started) * 1000.0
             return result
         except Exception as exc:
             result = self.fallback.rewrite(query, context)
             result.fallback_used = True
             result.error_message = type(exc).__name__
-            result.latency_ms = (time.monotonic() - started) * 1000.0
+            result.latency_ms = (time.perf_counter() - started) * 1000.0
             return result
         finally:
             executor.shutdown(wait=False, cancel_futures=True)

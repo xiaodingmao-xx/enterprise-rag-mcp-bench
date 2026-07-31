@@ -22,6 +22,7 @@ def create_sparse_indexer(
     """Create the configured sparse index backend."""
     backend = get_sparse_backend(settings)
     if backend in {"sqlite_fts5", "fts5"}:
+        from src.core.query_engine.tokenizer import build_domain_tokenizer
         from src.ingestion.storage.sqlite_fts5_indexer import SQLiteFTS5Indexer
 
         fts5 = getattr(getattr(settings, "retrieval", None), "fts5", None)
@@ -30,12 +31,16 @@ def create_sparse_indexer(
         match_mode = getattr(fts5, "match_mode", "or")
         busy_timeout_ms = getattr(fts5, "busy_timeout_ms", 10000)
         max_retries = getattr(fts5, "max_retries", 3)
+        # Same builder as the query path (SparseRetriever.search), so indexed
+        # tokens and query tokens are produced by identical rules.
+        domain_tokenizer = build_domain_tokenizer(settings)
         return SQLiteFTS5Indexer(
             db_path=str(resolve_path(db_path)),
             tokenizer=tokenizer,
             match_mode=match_mode,
             busy_timeout_ms=busy_timeout_ms,
             max_retries=max_retries,
+            text_tokenizer=domain_tokenizer.tokenize_to_text,
         )
 
     if backend not in {"json_bm25", "bm25", "json"}:

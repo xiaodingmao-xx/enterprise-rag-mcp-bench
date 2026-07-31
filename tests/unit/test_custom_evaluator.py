@@ -161,3 +161,77 @@ class TestCustomEvaluatorBoundary:
             evaluator.evaluate("", [{"id": "x"}])
         with pytest.raises(ValueError):
             evaluator.evaluate("q", [])
+
+
+class TestRetrievalResultIds:
+    """Objects must resolve ids through the same field list as dicts.
+
+    Every retriever in this project returns RetrievalResult, which carries
+    chunk_id and no id. The object branch only looked for `id`, so scoring
+    real retrieval output raised "Unable to extract id ... of type
+    RetrievalResult" and chunk-level IR metrics could never be produced.
+    """
+
+    @staticmethod
+    def _result(chunk_id: str):
+        from src.core.types import RetrievalResult
+
+        return RetrievalResult(
+            chunk_id=chunk_id,
+            score=0.9,
+            text="body",
+            metadata={"source_path": "docs/a.md"},
+        )
+
+    def test_chunk_id_is_accepted_from_an_object(self) -> None:
+        evaluator = CustomEvaluator(metrics=["hit_rate", "mrr"])
+        metrics = evaluator.evaluate(
+            "q", [self._result("c1")], ground_truth={"ids": ["c1"]}
+        )
+        assert metrics["hit_rate"] == 1.0
+        assert metrics["mrr"] == 1.0
+
+    def test_a_miss_scores_zero_rather_than_raising(self) -> None:
+        evaluator = CustomEvaluator(metrics=["hit_rate"])
+        metrics = evaluator.evaluate(
+            "q", [self._result("c1")], ground_truth={"ids": ["other"]}
+        )
+        assert metrics["hit_rate"] == 0.0
+
+    def test_plain_id_attribute_still_works(self) -> None:
+        class _Legacy:
+            id = "c1"
+
+        evaluator = CustomEvaluator(metrics=["hit_rate"])
+        assert evaluator.evaluate("q", [_Legacy()], ground_truth=["c1"])["hit_rate"] == 1.0
+
+    def test_an_object_with_no_id_field_is_still_rejected(self) -> None:
+        class _Opaque:
+            text = "body"
+
+        evaluator = CustomEvaluator(metrics=["hit_rate"])
+        with pytest.raises(ValueError, match="Unable to extract id"):
+            evaluator.evaluate("q", [_Opaque()], ground_truth=["c1"])
+
+
+class TestUnmeasuredIsNotZero:
+    """No answer key means undefined, not a score of zero.
+
+    Every case in the shipped golden set had an empty expected_chunk_ids, so
+    hit_rate and mrr were reported as 0.0 -- indistinguishable from a
+    retriever that found nothing, on a dashboard that showed it as a score.
+    """
+
+    def test_absent_ground_truth_omits_the_metrics(self) -> None:
+        evaluator = CustomEvaluator(metrics=["hit_rate", "mrr"])
+        assert evaluator.evaluate("q", [{"id": "c1"}]) == {}
+
+    def test_empty_ground_truth_list_omits_the_metrics(self) -> None:
+        evaluator = CustomEvaluator(metrics=["hit_rate", "mrr"])
+        assert evaluator.evaluate("q", [{"id": "c1"}], ground_truth=[]) == {}
+
+    def test_a_genuine_miss_still_scores_zero(self) -> None:
+        """The distinction only holds if real misses keep reporting 0.0."""
+        evaluator = CustomEvaluator(metrics=["hit_rate", "mrr"])
+        metrics = evaluator.evaluate("q", [{"id": "c1"}], ground_truth=["other"])
+        assert metrics == {"hit_rate": 0.0, "mrr": 0.0}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import re
 import uuid
 from pathlib import Path
@@ -11,6 +12,23 @@ from typing import Any
 from src.api.errors import APIError
 from src.core.settings import Settings, resolve_path
 from src.security.context import RequestContext
+
+
+def resolve_uploaded_file(file_path: str, upload_dir: str | Path) -> Path:
+    """Resolve one existing file contained by the configured upload root."""
+    root = Path(upload_dir).resolve()
+    try:
+        path = Path(file_path).resolve()
+    except OSError as exc:
+        raise APIError("VALIDATION_ERROR", "The upload path is not valid") from exc
+    if not path.is_relative_to(root):
+        raise APIError(
+            "VALIDATION_ERROR",
+            "file_path must point inside the configured ingestion directory",
+        )
+    if not path.is_file():
+        raise APIError("INGESTION_FAILED", "The uploaded file was not found")
+    return path
 
 
 class IngestionService:
@@ -51,15 +69,16 @@ class IngestionService:
                 path = upload_dir / f"{job_id}_{safe_name}"
                 path.write_text(str(content), encoding="utf-8")
             else:
-                path = Path(str(file_path))
-                if not path.is_file():
-                    raise APIError("INGESTION_FAILED", "The ingestion source file was not found")
+                path = self._resolve_ingestable_path(str(file_path), queue)
             queue_job_id = await asyncio.to_thread(
-                queue.submit_file,
-                path,
-                collection=collection,
-                force=bool(payload.get("force", False)),
-                original_name=str(payload.get("filename") or path.name),
+                functools.partial(
+                    queue.submit_file,
+                    path,
+                    collection=collection,
+                    force=bool(payload.get("force", False)),
+                    original_name=str(payload.get("filename") or path.name),
+                    request_context=context,
+                )
             )
             if queue_job_id != job_id:
                 self._jobs[queue_job_id] = {**record, "job_id": queue_job_id}
@@ -73,25 +92,66 @@ class IngestionService:
             raise APIError("INGESTION_FAILED", "Unable to create ingestion job") from exc
         return dict(self._jobs[job_id])
 
+    @staticmethod
+    def _resolve_ingestable_path(file_path: str, queue: Any) -> Path:
+        """Resolve ``file_path`` to a real file inside the upload directory.
+
+        Without this check the endpoint is a server-side file read: any
+        authenticated tenant could submit ``config/settings.yaml`` or ``.env``
+        and then retrieve the credentials back out through an ordinary query.
+        The upload directory is the same root the inline-content branch writes
+        into, so a caller wanting to ingest a server-side file stages it there.
+
+        Resolution happens before the containment test so that ``..`` segments
+        and symlinks cannot escape the root.
+        """
+        root = Path(
+            getattr(queue, "upload_dir", None) or resolve_path("./data/uploads/ingestion")
+        )
+        return resolve_uploaded_file(file_path, root)
+
     async def get_job(self, job_id: str, context: RequestContext) -> dict[str, Any]:
         record = self._jobs.get(job_id)
-        if record is None and self.queue is not None:
-            raw = await asyncio.to_thread(self.queue.get_job, job_id)
-            if raw is not None:
-                record = {**raw, "tenant_id": str(context.tenant_id or "local")}
-        if record is None:
-            raise APIError("INGESTION_JOB_NOT_FOUND", "Ingestion job not found")
-        if str(record.get("tenant_id")) != str(context.tenant_id):
-            raise APIError("TENANT_MISMATCH", "The ingestion job belongs to another tenant")
         if self.queue is not None:
             raw = await asyncio.to_thread(self.queue.get_job, job_id)
-            if raw:
-                record = {**record, **raw}
+            if raw is not None:
+                # Never restamp the caller's tenant onto a persisted job: that
+                # would make the ownership check below unconditionally pass.
+                record = {**(record or {}), **raw}
+        if record is None:
+            raise APIError("INGESTION_JOB_NOT_FOUND", "Ingestion job not found")
+        if not self._owns_job(record, context):
+            # Report as missing rather than as a tenant mismatch so the endpoint
+            # cannot be used to probe which job IDs exist.
+            raise APIError("INGESTION_JOB_NOT_FOUND", "Ingestion job not found")
         return dict(record)
 
     async def list_jobs(self, context: RequestContext, *, limit: int = 50) -> list[dict[str, Any]]:
-        return [
-            item
-            for item in self._jobs.values()
-            if str(item.get("tenant_id")) == str(context.tenant_id)
-        ][:limit]
+        records: dict[str, dict[str, Any]] = {
+            str(job_id): dict(item) for job_id, item in self._jobs.items()
+        }
+        if self.queue is not None:
+            persisted = await asyncio.to_thread(
+                functools.partial(
+                    self.queue.list_jobs,
+                    limit=max(int(limit), 1),
+                    tenant_id=context.tenant_id,
+                )
+            )
+            for raw in persisted or []:
+                job_id = str(raw.get("job_id"))
+                records[job_id] = {**records.get(job_id, {}), **raw}
+        return [item for item in records.values() if self._owns_job(item, context)][:limit]
+
+    @staticmethod
+    def _owns_job(record: dict[str, Any], context: RequestContext) -> bool:
+        """Whether ``context`` may see this job.
+
+        Jobs written before ownership was persisted have no tenant recorded.
+        They stay invisible to tenant-scoped callers rather than being granted
+        to whoever asks first.
+        """
+        owner = record.get("tenant_id")
+        if owner is None:
+            return False
+        return str(owner) == str(context.tenant_id)

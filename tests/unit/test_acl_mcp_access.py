@@ -5,11 +5,18 @@ from __future__ import annotations
 import sys
 import types
 import importlib.machinery
+import importlib.util
 from types import SimpleNamespace
 
 # The repository's optional MCP dependency is not required for these pure
 # boundary tests. Provide the tiny SDK surface imported by the tool modules.
-if "mcp" not in sys.modules:
+#
+# Gate on whether the real SDK is *installable*, not on whether it happens to be
+# imported yet: this module is usually imported before anything touches mcp, so
+# a `"mcp" not in sys.modules` check would install the stubs even when the real
+# package exists, and every later importer would then be stuck with a stub that
+# lacks most of the SDK surface.
+if importlib.util.find_spec("mcp") is None:
     mcp = types.ModuleType("mcp")
     mcp.__spec__ = importlib.machinery.ModuleSpec("mcp", loader=None)
     mcp.types = SimpleNamespace(TextContent=object, CallToolResult=object, Tool=object)

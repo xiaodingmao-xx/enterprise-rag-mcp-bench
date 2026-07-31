@@ -43,12 +43,15 @@ class FileIntegrityChecker(ABC):
         pass
     
     @abstractmethod
-    def should_skip(self, file_hash: str) -> bool:
+    def should_skip(self, file_hash: str, collection: Optional[str] = None) -> bool:
         """Check if file should be skipped based on hash.
-        
+
         Args:
             file_hash: SHA256 hash of the file.
-            
+            collection: Collection being ingested into. Implementations must
+                scope the check to it when supplied, so that the same file can
+                be ingested into more than one collection.
+
         Returns:
             True if file has been successfully processed before, False otherwise.
         """
@@ -75,16 +78,17 @@ class FileIntegrityChecker(ABC):
     
     @abstractmethod
     def mark_failed(
-        self, 
-        file_hash: str, 
-        file_path: str, 
-        error_msg: str
+        self,
+        file_hash: str,
+        file_path: str,
+        error_msg: str,
+        collection: Optional[str] = None
     ) -> None:
         """Mark file processing as failed.
-        
+
         Failed files are tracked but not skipped on subsequent runs,
         allowing retries.
-        
+
         Args:
             file_hash: SHA256 hash of the file.
             file_path: Original file path (for tracking).
@@ -96,11 +100,13 @@ class FileIntegrityChecker(ABC):
         pass
 
     @abstractmethod
-    def remove_record(self, file_hash: str) -> bool:
+    def remove_record(self, file_hash: str, collection: Optional[str] = None) -> bool:
         """Remove an ingestion record by its file hash.
 
         Args:
             file_hash: SHA256 hash identifying the record.
+            collection: Optional collection scope; when omitted every
+                collection's record for the hash is removed.
 
         Returns:
             True if a record was deleted, False if not found.
@@ -180,18 +186,23 @@ class SQLiteIntegrityChecker(FileIntegrityChecker):
             # Enable WAL mode for concurrent access
             conn.execute("PRAGMA journal_mode=WAL")
             
-            # Create table if not exists
+            # Create table if not exists. The primary key includes the
+            # collection: the same file legitimately belongs to more than one
+            # collection, and keying on the hash alone made the second ingest
+            # look like a duplicate and get skipped.
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS ingestion_history (
-                    file_hash TEXT PRIMARY KEY,
+                    file_hash TEXT NOT NULL,
                     file_path TEXT NOT NULL,
                     status TEXT NOT NULL,
-                    collection TEXT,
+                    collection TEXT NOT NULL DEFAULT '',
                     error_msg TEXT,
                     processed_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (file_hash, collection)
                 )
             """)
+            self._migrate_to_collection_scoped_key(conn)
             
             # Create index on status for faster queries
             conn.execute("""
@@ -240,29 +251,72 @@ class SQLiteIntegrityChecker(FileIntegrityChecker):
         
         return sha256_hash.hexdigest()
     
-    def should_skip(self, file_hash: str) -> bool:
+    @staticmethod
+    def _migrate_to_collection_scoped_key(conn: sqlite3.Connection) -> None:
+        """Rebuild a legacy table whose primary key was the file hash alone.
+
+        SQLite cannot alter a primary key in place, so the rows are copied into
+        the current schema. NULL collections become '' to satisfy the key.
+        """
+        columns = conn.execute("PRAGMA table_info(ingestion_history)").fetchall()
+        primary_key = [row[1] for row in columns if row[5]]
+        if primary_key == ["file_hash", "collection"]:
+            return
+
+        conn.execute("ALTER TABLE ingestion_history RENAME TO ingestion_history_legacy")
+        conn.execute("""
+            CREATE TABLE ingestion_history (
+                file_hash TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                status TEXT NOT NULL,
+                collection TEXT NOT NULL DEFAULT '',
+                error_msg TEXT,
+                processed_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (file_hash, collection)
+            )
+        """)
+        conn.execute("""
+            INSERT OR REPLACE INTO ingestion_history
+                (file_hash, file_path, status, collection, error_msg, processed_at, updated_at)
+            SELECT file_hash, file_path, status, COALESCE(collection, ''),
+                   error_msg, processed_at, updated_at
+            FROM ingestion_history_legacy
+        """)
+        conn.execute("DROP TABLE ingestion_history_legacy")
+
+    def should_skip(self, file_hash: str, collection: Optional[str] = None) -> bool:
         """Check if file should be skipped.
-        
+
         Only files with status='success' are skipped. Failed files
         can be retried.
-        
+
         Args:
             file_hash: SHA256 hash of the file.
-            
+            collection: Collection the file is being ingested into. When given,
+                a success in a *different* collection does not cause a skip.
+                When omitted, any successful ingest matches (legacy behaviour).
+
         Returns:
-            True if file has status='success', False otherwise.
+            True if the file has status='success' for the given scope.
         """
         conn = sqlite3.connect(self.db_path)
         try:
-            cursor = conn.execute(
-                "SELECT status FROM ingestion_history WHERE file_hash = ?",
-                (file_hash,)
-            )
+            if collection is None:
+                cursor = conn.execute(
+                    "SELECT status FROM ingestion_history WHERE file_hash = ?",
+                    (file_hash,)
+                )
+            else:
+                cursor = conn.execute(
+                    "SELECT status FROM ingestion_history WHERE file_hash = ? AND collection = ?",
+                    (file_hash, collection)
+                )
             result = cursor.fetchone()
-            
+
             if result is None:
                 return False
-            
+
             return result[0] == "success"
         finally:
             conn.close()
@@ -287,34 +341,34 @@ class SQLiteIntegrityChecker(FileIntegrityChecker):
         """
         now = datetime.now(timezone.utc).isoformat()
         
+        scope = collection or ""
         conn = sqlite3.connect(self.db_path)
         try:
             # Check if record exists to preserve processed_at
             cursor = conn.execute(
-                "SELECT processed_at FROM ingestion_history WHERE file_hash = ?",
-                (file_hash,)
+                "SELECT processed_at FROM ingestion_history WHERE file_hash = ? AND collection = ?",
+                (file_hash, scope)
             )
             result = cursor.fetchone()
-            
+
             if result:
                 # Update existing record
                 conn.execute("""
-                    UPDATE ingestion_history 
+                    UPDATE ingestion_history
                     SET file_path = ?,
                         status = 'success',
-                        collection = ?,
                         error_msg = NULL,
                         updated_at = ?
-                    WHERE file_hash = ?
-                """, (file_path, collection, now, file_hash))
+                    WHERE file_hash = ? AND collection = ?
+                """, (file_path, now, file_hash, scope))
             else:
                 # Insert new record
                 conn.execute("""
-                    INSERT INTO ingestion_history 
+                    INSERT INTO ingestion_history
                     (file_hash, file_path, status, collection, error_msg, processed_at, updated_at)
                     VALUES (?, ?, 'success', ?, NULL, ?, ?)
-                """, (file_hash, file_path, collection, now, now))
-            
+                """, (file_hash, file_path, scope, now, now))
+
             conn.commit()
         except sqlite3.Error as e:
             raise RuntimeError(f"Failed to mark success for {file_path}: {e}")
@@ -322,73 +376,108 @@ class SQLiteIntegrityChecker(FileIntegrityChecker):
             conn.close()
     
     def mark_failed(
-        self, 
-        file_hash: str, 
-        file_path: str, 
-        error_msg: str
+        self,
+        file_hash: str,
+        file_path: str,
+        error_msg: str,
+        collection: Optional[str] = None
     ) -> None:
         """Mark file processing as failed.
-        
+
         Failed files are not skipped, allowing retries.
-        
+
         Args:
             file_hash: SHA256 hash of the file.
             file_path: Original file path (for tracking).
             error_msg: Error message describing the failure.
-            
+            collection: Collection the ingest targeted.
+
         Raises:
             RuntimeError: If database operation fails.
         """
         now = datetime.now(timezone.utc).isoformat()
-        
+        scope = collection or ""
+
         conn = sqlite3.connect(self.db_path)
         try:
             # Check if record exists to preserve processed_at
             cursor = conn.execute(
-                "SELECT processed_at FROM ingestion_history WHERE file_hash = ?",
-                (file_hash,)
+                "SELECT processed_at FROM ingestion_history WHERE file_hash = ? AND collection = ?",
+                (file_hash, scope)
             )
             result = cursor.fetchone()
-            
+
             if result:
                 # Update existing record
                 conn.execute("""
-                    UPDATE ingestion_history 
+                    UPDATE ingestion_history
                     SET file_path = ?,
                         status = 'failed',
                         error_msg = ?,
                         updated_at = ?
-                    WHERE file_hash = ?
-                """, (file_path, error_msg, now, file_hash))
+                    WHERE file_hash = ? AND collection = ?
+                """, (file_path, error_msg, now, file_hash, scope))
             else:
                 # Insert new record
                 conn.execute("""
-                    INSERT INTO ingestion_history 
+                    INSERT INTO ingestion_history
                     (file_hash, file_path, status, collection, error_msg, processed_at, updated_at)
-                    VALUES (?, ?, 'failed', NULL, ?, ?, ?)
-                """, (file_hash, file_path, error_msg, now, now))
-            
+                    VALUES (?, ?, 'failed', ?, ?, ?, ?)
+                """, (file_hash, file_path, scope, error_msg, now, now))
+
             conn.commit()
         except sqlite3.Error as e:
             raise RuntimeError(f"Failed to mark failure for {file_path}: {e}")
         finally:
             conn.close()
 
-    def remove_record(self, file_hash: str) -> bool:
+    def get_hash_by_path(self, file_path: str, collection: Optional[str] = None) -> Optional[str]:
+        """Return the recorded content hash for a path, if any.
+
+        Used before re-indexing to locate the *previous* version of a file so
+        its stale entries can be removed: once the file's content changes its
+        new hash no longer identifies anything written by the earlier ingest.
+        """
+        conn = sqlite3.connect(self.db_path)
+        try:
+            if collection is None:
+                cursor = conn.execute(
+                    "SELECT file_hash FROM ingestion_history WHERE file_path = ? ORDER BY updated_at DESC LIMIT 1",
+                    (file_path,),
+                )
+            else:
+                cursor = conn.execute(
+                    "SELECT file_hash FROM ingestion_history WHERE file_path = ? AND collection = ? ORDER BY updated_at DESC LIMIT 1",
+                    (file_path, collection),
+                )
+            row = cursor.fetchone()
+            return str(row[0]) if row else None
+        finally:
+            conn.close()
+
+    def remove_record(self, file_hash: str, collection: Optional[str] = None) -> bool:
         """Remove an ingestion record by its file hash.
 
         Args:
             file_hash: SHA256 hash identifying the record.
+            collection: When given, only that collection's record is removed;
+                otherwise every collection's record for the hash is removed.
 
         Returns:
             True if a record was deleted, False if not found.
         """
         conn = sqlite3.connect(self.db_path)
         try:
-            cursor = conn.execute(
-                "DELETE FROM ingestion_history WHERE file_hash = ?",
-                (file_hash,),
-            )
+            if collection is None:
+                cursor = conn.execute(
+                    "DELETE FROM ingestion_history WHERE file_hash = ?",
+                    (file_hash,),
+                )
+            else:
+                cursor = conn.execute(
+                    "DELETE FROM ingestion_history WHERE file_hash = ? AND collection = ?",
+                    (file_hash, collection),
+                )
             conn.commit()
             return cursor.rowcount > 0
         except sqlite3.Error as e:

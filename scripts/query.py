@@ -31,10 +31,9 @@ _REPO_ROOT = _SCRIPT_DIR.parent
 sys.path.insert(0, str(_REPO_ROOT))
 
 # Set UTF-8 encoding for Windows console
-if sys.platform == "win32":
-    import io
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+from scripts._console import configure_utf8_console  # noqa: E402
+
+configure_utf8_console()
 
 # Ensure project root is in path for imports
 project_root = Path(__file__).parent.parent

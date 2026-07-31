@@ -12,6 +12,8 @@ Run only when validating Azure Embedding configuration.
 """
 
 import pytest
+
+pytestmark = pytest.mark.llm  # real API calls / real pipeline; excluded by default via -m "not llm"
 from src.ingestion.embedding.dense_encoder import DenseEncoder
 from src.core.types import Chunk
 from src.core.settings import load_settings

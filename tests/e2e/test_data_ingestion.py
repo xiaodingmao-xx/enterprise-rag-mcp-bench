@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.llm  # real API calls / real pipeline; excluded by default via -m "not llm"
+
 # Project root for script execution
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 

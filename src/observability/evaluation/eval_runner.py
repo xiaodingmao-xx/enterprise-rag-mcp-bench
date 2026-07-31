@@ -32,12 +32,16 @@ class GoldenTestCase:
         query: The test query string.
         expected_chunk_ids: Ground-truth chunk IDs for IR metrics.
         expected_sources: Ground-truth source file names (optional).
+        expected_image_ids: Stable IDs for image-grounded retrieval evaluation.
+        expected_image_sources: Source paths for image-grounded retrieval evaluation.
         reference_answer: Reference answer text for LLM-as-Judge (optional).
     """
 
     query: str
     expected_chunk_ids: List[str] = field(default_factory=list)
     expected_sources: List[str] = field(default_factory=list)
+    expected_image_ids: List[str] = field(default_factory=list)
+    expected_image_sources: List[str] = field(default_factory=list)
     reference_answer: Optional[str] = None
 
     @classmethod
@@ -46,6 +50,8 @@ class GoldenTestCase:
             query=data["query"],
             expected_chunk_ids=data.get("expected_chunk_ids", []),
             expected_sources=data.get("expected_sources", []),
+            expected_image_ids=data.get("expected_image_ids", []),
+            expected_image_sources=data.get("expected_image_sources", []),
             reference_answer=data.get("reference_answer"),
         )
 
@@ -227,7 +233,7 @@ class EvalRunner:
             test_set_path=str(test_set_path),
         )
 
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
 
         for idx, tc in enumerate(test_cases):
             logger.info("Evaluating [%d/%d]: %s", idx + 1, len(test_cases), tc.query[:60])
@@ -239,7 +245,7 @@ class EvalRunner:
             )
             report.query_results.append(qr)
 
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         report.total_elapsed_ms = max(elapsed_ms, 0.1)
         report.aggregate_metrics = self._aggregate_metrics(report.query_results)
 
@@ -270,7 +276,7 @@ class EvalRunner:
         Returns:
             QueryResult with metrics for this test case.
         """
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         qr = QueryResult(query=test_case.query)
 
         # Step 1: Retrieve chunks
@@ -306,8 +312,72 @@ class EvalRunner:
             logger.warning("Evaluation failed for '%s': %s", test_case.query[:40], exc)
             qr.metrics = {}
 
-        qr.elapsed_ms = (time.monotonic() - t0) * 1000.0
+        # Step 5: Source-level IR metrics.
+        #
+        # Chunk IDs are exact but derived from content hashes, so a golden set
+        # written in them expires the moment a document is re-chunked. Naming
+        # the documents that must be retrieved survives re-chunking and is what
+        # a hand-authored set can realistically state -- which is why every
+        # expected_chunk_ids field in the shipped set was left empty, and why
+        # no IR metric was ever computed.
+        #
+        # These are reported under a source_ prefix because "we retrieved from
+        # the right document" is a weaker claim than "we retrieved the right
+        # chunk", and the two must not be read as the same number.
+        if test_case.expected_sources:
+            qr.metrics.update(
+                self._source_level_metrics(retrieved_chunks, test_case.expected_sources, top_k)
+            )
+
+        qr.elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return qr
+
+    def _source_level_metrics(
+        self,
+        retrieved_chunks: List[Any],
+        expected_sources: List[str],
+        k: int,
+    ) -> Dict[str, float]:
+        """Rank retrieved chunks by their source document and score that."""
+        from src.observability.evaluation.ir_metrics import evaluate_ranking_at_k
+
+        ranking = [self._normalize_source(self._get_source(c)) for c in retrieved_chunks]
+        relevant = {self._normalize_source(s) for s in expected_sources if s}
+        scored = evaluate_ranking_at_k(ranking, relevant, k)
+        return {f"source_{name}": value for name, value in scored.items()}
+
+    @staticmethod
+    def _normalize_source(source: Optional[str]) -> str:
+        """Reduce a source to a comparable form.
+
+        A golden set names documents the way a human would ("faq.md"), while
+        retrieval returns whatever absolute path was ingested. Comparing on the
+        file name with normalized separators lets the two meet.
+        """
+        if not source:
+            return ""
+        return str(source).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+
+    @staticmethod
+    def _get_source(chunk: Any) -> Optional[str]:
+        """Extract the originating document path from a retrieved chunk."""
+        metadata: Any = None
+        if isinstance(chunk, dict):
+            metadata = chunk.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = chunk
+        else:
+            metadata = getattr(chunk, "metadata", None)
+        if isinstance(metadata, dict):
+            for key in ("source_path", "source", "file_path"):
+                value = metadata.get(key)
+                if value:
+                    return str(value)
+        for key in ("source_path", "source", "file_path"):
+            value = getattr(chunk, key, None)
+            if value:
+                return str(value)
+        return None
 
     def _retrieve(
         self,

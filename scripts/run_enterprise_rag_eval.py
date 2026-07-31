@@ -769,7 +769,7 @@ def _run_generation_and_ragas(
     ragas_latency_ms: float | None = None
 
     if enable_generation or enable_ragas:
-        generation_t0 = time.monotonic()
+        generation_t0 = time.perf_counter()
         try:
             generated_answer = _generate_grounded_answer(
                 query=query,
@@ -778,11 +778,11 @@ def _run_generation_and_ragas(
             )
         except Exception as exc:
             generation_error = str(exc)
-        generation_latency_ms = (time.monotonic() - generation_t0) * 1000.0
+        generation_latency_ms = (time.perf_counter() - generation_t0) * 1000.0
         metrics["generation_latency_ms"] = round(generation_latency_ms, 1)
 
     if enable_ragas:
-        ragas_t0 = time.monotonic()
+        ragas_t0 = time.perf_counter()
         if ragas_evaluator is None:
             ragas_error = "ragas evaluator is not configured"
         elif not generated_answer:
@@ -804,7 +804,7 @@ def _run_generation_and_ragas(
                 )
             except Exception as exc:
                 ragas_error = str(exc)
-        ragas_latency_ms = (time.monotonic() - ragas_t0) * 1000.0
+        ragas_latency_ms = (time.perf_counter() - ragas_t0) * 1000.0
         metrics["ragas_latency_ms"] = round(ragas_latency_ms, 1)
 
     return {
@@ -836,7 +836,7 @@ def _evaluate_mode(
     ragas_cache_namespace: dict[str, Any] | None = None,
     progress: bool = False,
 ) -> dict[str, Any]:
-    mode_t0 = time.monotonic()
+    mode_t0 = time.perf_counter()
     query_results: list[dict[str, Any]] = []
     postprocess_jobs: list[dict[str, Any]] = []
     _, _, run_retrieval, serialise_result = _ablation_helpers()
@@ -848,7 +848,7 @@ def _evaluate_mode(
     )
 
     for index, test_case in enumerate(test_cases, start=1):
-        query_t0 = time.monotonic()
+        query_t0 = time.perf_counter()
         retrieved_results: list[Any] = []
         error: str | None = None
 
@@ -864,7 +864,7 @@ def _evaluate_mode(
             error = str(exc)
             retrieval_error_count += 1
 
-        latency_ms = (time.monotonic() - query_t0) * 1000.0
+        latency_ms = (time.perf_counter() - query_t0) * 1000.0
         retrieved_doc_ids = _retrieved_doc_ids(retrieved_results)
         skipped = not test_case.expected_doc_ids
 
@@ -942,7 +942,7 @@ def _evaluate_mode(
             if enable_ragas:
                 query_result["metrics"]["ragas_latency_ms"] = 0.0
         query_result["metrics"]["end_to_end_latency_ms"] = round(
-            (time.monotonic() - query_t0) * 1000.0,
+            (time.perf_counter() - query_t0) * 1000.0,
             1,
         )
 
@@ -1061,7 +1061,7 @@ def _evaluate_mode(
         "error_count": error_count,
         "ragas_cache_hit_count": ragas_cache_hit_count,
         "aggregate_metrics": _aggregate_query_metrics(query_results, top_k),
-        "elapsed_ms": round((time.monotonic() - mode_t0) * 1000.0, 1),
+        "elapsed_ms": round((time.perf_counter() - mode_t0) * 1000.0, 1),
         "query_results": query_results,
     }
 
@@ -1275,7 +1275,7 @@ def run_enterprise_rag_eval(
         "results": {},
     }
 
-    total_t0 = time.monotonic()
+    total_t0 = time.perf_counter()
     for mode in args.modes:
         report["results"][mode] = _evaluate_mode(
             mode=mode,
@@ -1294,7 +1294,7 @@ def run_enterprise_rag_eval(
             ragas_cache_namespace=ragas_cache_namespace,
             progress=bool(args.progress),
         )
-    report["total_elapsed_ms"] = round((time.monotonic() - total_t0) * 1000.0, 1)
+    report["total_elapsed_ms"] = round((time.perf_counter() - total_t0) * 1000.0, 1)
 
     json_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2),

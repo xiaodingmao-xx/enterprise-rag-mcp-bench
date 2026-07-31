@@ -143,7 +143,12 @@ class ProtocolHandler:
         tool = self.tools[name]
         try:
             self._logger.info("Executing tool: %s", name)
-            security_tools = {"query_knowledge_hub", "list_collections", "get_document_summary"}
+            security_tools = {
+                "query_knowledge_hub",
+                "list_collections",
+                "get_document_summary",
+                "search_by_image",
+            }
             safe_arguments = dict(arguments or {})
             # Identity-bearing tool arguments are never trusted. The context
             # comes from the protocol/application boundary only.
@@ -228,6 +233,9 @@ def _register_default_tools(protocol_handler: ProtocolHandler) -> None:
     # Import and register get_document_summary tool
     from src.mcp_server.tools.get_document_summary import register_tool as register_summary_tool
     register_summary_tool(protocol_handler)
+
+    from src.mcp_server.tools.search_by_image import register_tool as register_image_tool
+    register_image_tool(protocol_handler)
 
 
 def create_mcp_server(

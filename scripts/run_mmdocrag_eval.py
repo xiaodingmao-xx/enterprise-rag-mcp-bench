@@ -14,14 +14,15 @@ document QA metrics on top of retrieved chunks:
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import sys
 import time
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, Sequence
-
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -62,7 +63,7 @@ class MMDocRAGTestCase:
     expected_evidence: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "MMDocRAGTestCase":
+    def from_dict(cls, data: dict[str, Any]) -> MMDocRAGTestCase:
         """Create a test case while preserving backward compatibility."""
 
         return cls(
@@ -73,23 +74,42 @@ class MMDocRAGTestCase:
             expected_chunk_ids=[str(item) for item in data.get("expected_chunk_ids", [])],
             expected_sources=[str(item) for item in data.get("expected_sources", [])],
             expected_pages=list(data.get("expected_pages", [])),
-            expected_modalities=[
-                str(item) for item in data.get("expected_modalities", [])
-            ],
+            expected_modalities=[str(item) for item in data.get("expected_modalities", [])],
             expected_evidence=[
                 item for item in data.get("expected_evidence", []) if isinstance(item, dict)
             ],
         )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run MMDocRAG evaluation with retrieval, multimodal, generation, citation, and latency metrics.",
     )
     parser.add_argument(
+        "--source",
+        choices=("fixture", "huggingface"),
+        default="fixture",
+        help="Read the local fixture or stream public MMDocRAG JSONL rows.",
+    )
+    parser.add_argument(
         "--dataset",
         default="tests/fixtures/mmdocrag_golden_test_set.json",
-        help="MMDocRAG golden test set JSON path.",
+        help="Local MMDocRAG fixture path when --source=fixture.",
+    )
+    parser.add_argument(
+        "--hf-dataset",
+        default="MMDocIR/MMDocRAG",
+        help="Hugging Face dataset repository when --source=huggingface.",
+    )
+    parser.add_argument(
+        "--hf-data-file",
+        default="dev_15.jsonl",
+        help="Explicit JSONL file to stream from the Hugging Face repository.",
+    )
+    parser.add_argument(
+        "--hf-split",
+        default="train",
+        help="Logical split name used by the streaming JSON loader.",
     )
     parser.add_argument(
         "--config",
@@ -131,7 +151,18 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Print and save a Markdown summary table next to the JSON file.",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=3,
+        help="Evaluate only the first N cases (default: 3 smoke cases).",
+    )
+    parser.add_argument(
+        "--allow-large-run",
+        action="store_true",
+        help="Explicitly allow more than 3 cases.",
+    )
+    return parser.parse_args(argv)
 
 
 def _resolve_path(path: str | Path) -> Path:
@@ -155,6 +186,130 @@ def load_mmdocrag_test_set(path: str | Path) -> list[MMDocRAGTestCase]:
     return [MMDocRAGTestCase.from_dict(item) for item in raw_cases]
 
 
+def _non_empty_strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        items = [value]
+    elif isinstance(value, Sequence):
+        items = list(value)
+    else:
+        items = []
+
+    return [str(item).strip() for item in items if str(item).strip()]
+
+
+def _unique(values: Iterable[str]) -> list[str]:
+    return list(dict.fromkeys(values))
+
+
+def normalize_public_mmdocrag_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Normalize one public MMDocRAG-style row without losing ground truth."""
+
+    query = str(record.get("query") or record.get("question") or "").strip()
+    if not query:
+        raise ValueError("MMDocRAG public record is missing a query")
+
+    evidence = record.get("evidence", [])
+    if not isinstance(evidence, Sequence) or isinstance(evidence, (str, bytes)):
+        evidence = []
+    evidence_items = [item for item in evidence if isinstance(item, dict)]
+
+    expected_sources = _non_empty_strings(record.get("expected_sources"))
+    if not expected_sources:
+        expected_sources = _non_empty_strings(
+            record.get("doc_name")
+            or record.get("document_id")
+            or record.get("source")
+            or record.get("source_id")
+        )
+    expected_sources.extend(
+        str(item["source"]).strip()
+        for item in evidence_items
+        if str(item.get("source", "")).strip()
+    )
+    expected_sources = _unique(expected_sources)
+    if not expected_sources:
+        raise ValueError("MMDocRAG public record is missing resolvable source ground truth")
+
+    modalities = _non_empty_strings(
+        record.get("modality")
+        or record.get("evidence_modality_type")
+        or record.get("expected_modalities")
+    )
+    modalities.extend(
+        str(item["modality"]).strip()
+        for item in evidence_items
+        if str(item.get("modality", "")).strip()
+    )
+
+    language = str(record.get("language") or record.get("lang") or "en").strip()
+    return {
+        "query": query,
+        "expected_sources": expected_sources,
+        "language": language or "en",
+        "modality": _unique(modalities),
+    }
+
+
+def iter_normalized_public_records(
+    records: Iterable[dict[str, Any]],
+    *,
+    limit: int,
+) -> Iterable[dict[str, Any]]:
+    """Yield at most ``limit`` normalized public records from a stream."""
+
+    if limit <= 0:
+        raise ValueError("--limit must be greater than 0")
+    for record in itertools.islice(records, limit):
+        yield normalize_public_mmdocrag_record(record)
+
+
+def load_huggingface_mmdocrag_test_set(
+    *,
+    dataset_id: str,
+    data_file: str,
+    split: str,
+    limit: int,
+    dataset_loader: Callable[..., Iterable[dict[str, Any]]] | None = None,
+) -> list[MMDocRAGTestCase]:
+    """Stream and normalize a bounded number of public MMDocRAG rows."""
+
+    if dataset_loader is None:
+        try:
+            from datasets import load_dataset
+        except ImportError as exc:
+            raise RuntimeError(
+                "The 'datasets' package is required for --source=huggingface"
+            ) from exc
+        dataset_loader = load_dataset
+
+    hf_path = f"hf://datasets/{dataset_id.strip('/')}/{data_file.lstrip('/')}"
+    records = dataset_loader(
+        "json",
+        data_files={split: hf_path},
+        split=split,
+        streaming=True,
+    )
+    normalized_records = iter_normalized_public_records(records, limit=limit)
+    return [
+        MMDocRAGTestCase.from_dict(
+            {
+                "query": record["query"],
+                "expected_sources": record["expected_sources"],
+                "expected_modalities": record["modality"],
+            }
+        )
+        for record in normalized_records
+    ]
+
+
+def _validate_limit(limit: int, *, allow_large_run: bool) -> int:
+    if limit <= 0:
+        raise ValueError("--limit must be greater than 0")
+    if limit > 3 and not allow_large_run:
+        raise ValueError("--limit is capped at 3; pass --allow-large-run explicitly")
+    return limit
+
+
 def _normalise_path(value: str) -> str:
     return str(value).strip().replace("\\", "/").lower()
 
@@ -169,19 +324,11 @@ def _expected_sources_use_basename(expected_sources: Iterable[str]) -> bool:
 
 
 def _evidence_chunk_ids(test_case: MMDocRAGTestCase) -> list[str]:
-    return [
-        str(item["chunk_id"])
-        for item in test_case.expected_evidence
-        if item.get("chunk_id")
-    ]
+    return [str(item["chunk_id"]) for item in test_case.expected_evidence if item.get("chunk_id")]
 
 
 def _evidence_sources(test_case: MMDocRAGTestCase) -> list[str]:
-    return [
-        str(item["source"])
-        for item in test_case.expected_evidence
-        if item.get("source")
-    ]
+    return [str(item["source"]) for item in test_case.expected_evidence if item.get("source")]
 
 
 def _relevance_labels(test_case: MMDocRAGTestCase) -> tuple[str, list[str]]:
@@ -231,9 +378,7 @@ def _aggregate_query_metrics(query_results: Sequence[dict[str, Any]]) -> dict[st
             metric_values.setdefault(key, []).append(float(value))
 
     return {
-        key: sum(values) / len(values)
-        for key, values in sorted(metric_values.items())
-        if values
+        key: sum(values) / len(values) for key, values in sorted(metric_values.items()) if values
     }
 
 
@@ -277,12 +422,12 @@ def _evaluate_mode(
     enable_generation: bool,
     judge: Any | None,
 ) -> dict[str, Any]:
-    mode_t0 = time.monotonic()
+    mode_t0 = time.perf_counter()
     query_results: list[dict[str, Any]] = []
 
     for index, test_case in enumerate(test_cases, start=1):
-        query_t0 = time.monotonic()
-        retrieval_t0 = time.monotonic()
+        query_t0 = time.perf_counter()
+        retrieval_t0 = time.perf_counter()
         retrieved_results: list[Any] = []
         error: str | None = None
         try:
@@ -295,7 +440,7 @@ def _evaluate_mode(
             )
         except Exception as exc:
             error = str(exc)
-        retrieval_latency_ms = (time.monotonic() - retrieval_t0) * 1000.0
+        retrieval_latency_ms = (time.perf_counter() - retrieval_t0) * 1000.0
 
         retrieved_ids = _chunk_ids(retrieved_results)
         relevance_type, relevant_labels = _relevance_labels(test_case)
@@ -325,11 +470,11 @@ def _evaluate_mode(
                 [f"modality_recall@{top_k}", f"image_hit@{top_k}", f"table_hit@{top_k}"]
             )
 
-        generation_t0 = time.monotonic()
+        generation_t0 = time.perf_counter()
         generated_answer = test_case.generated_answer
         if generated_answer is None and enable_generation:
             generated_answer = _generate_extractive_answer(retrieved_results)
-        generation_latency_ms = (time.monotonic() - generation_t0) * 1000.0
+        generation_latency_ms = (time.perf_counter() - generation_t0) * 1000.0
 
         contexts = _result_texts(retrieved_results)
         if judge is not None and generated_answer is not None:
@@ -377,7 +522,7 @@ def _evaluate_mode(
         else:
             metrics["citation_accuracy"] = citation_score
 
-        end_to_end_latency_ms = (time.monotonic() - query_t0) * 1000.0
+        end_to_end_latency_ms = (time.perf_counter() - query_t0) * 1000.0
         metrics["retrieval_latency_ms"] = retrieval_latency_ms
         metrics["generation_latency_ms"] = generation_latency_ms
         metrics["end_to_end_latency_ms"] = end_to_end_latency_ms
@@ -413,10 +558,8 @@ def _evaluate_mode(
         "mode": mode,
         "query_count": len(query_results),
         "evaluated_query_count": evaluated_query_count,
-        "aggregate_metrics": {
-            key: round(value, 4) for key, value in aggregate_metrics.items()
-        },
-        "elapsed_ms": round((time.monotonic() - mode_t0) * 1000.0, 1),
+        "aggregate_metrics": {key: round(value, 4) for key, value in aggregate_metrics.items()},
+        "elapsed_ms": round((time.perf_counter() - mode_t0) * 1000.0, 1),
         "query_results": query_results,
     }
 
@@ -481,13 +624,32 @@ def run_mmdocrag_eval(args: argparse.Namespace) -> tuple[dict[str, Any], Path, P
         raise ValueError("--top-k must be greater than 0")
     if args.candidate_k < 0:
         raise ValueError("--candidate-k must be greater than or equal to 0")
+    limit = _validate_limit(
+        int(getattr(args, "limit", 3)),
+        allow_large_run=bool(getattr(args, "allow_large_run", False)),
+    )
 
     config_path = _resolve_path(args.config)
-    dataset_path = _resolve_path(args.dataset)
     output_dir = _resolve_path(args.output_dir)
 
     settings = load_settings(config_path)
-    test_cases = load_mmdocrag_test_set(dataset_path)
+    source = str(getattr(args, "source", "fixture"))
+    if source == "fixture":
+        dataset_path = _resolve_path(args.dataset)
+        dataset_label = str(dataset_path)
+        test_cases = load_mmdocrag_test_set(dataset_path)[:limit]
+    elif source == "huggingface":
+        dataset_label = (
+            f"hf://datasets/{args.hf_dataset.strip('/')}/{args.hf_data_file.lstrip('/')}"
+        )
+        test_cases = load_huggingface_mmdocrag_test_set(
+            dataset_id=args.hf_dataset,
+            data_file=args.hf_data_file,
+            split=args.hf_split,
+            limit=limit,
+        )
+    else:
+        raise ValueError(f"Unsupported MMDocRAG source: {source}")
     components = _build_components(settings, args.collection)
     judge = _create_judge(settings, args.enable_llm_judge)
 
@@ -497,7 +659,8 @@ def run_mmdocrag_eval(args: argparse.Namespace) -> tuple[dict[str, Any], Path, P
 
     report: dict[str, Any] = {
         "timestamp": timestamp,
-        "dataset": str(dataset_path),
+        "source": source,
+        "dataset": dataset_label,
         "config": str(config_path),
         "collection": args.collection,
         "top_k": args.top_k,
@@ -509,7 +672,7 @@ def run_mmdocrag_eval(args: argparse.Namespace) -> tuple[dict[str, Any], Path, P
         "results": {},
     }
 
-    total_t0 = time.monotonic()
+    total_t0 = time.perf_counter()
     for mode in args.modes:
         report["results"][mode] = _evaluate_mode(
             mode=mode,
@@ -520,7 +683,7 @@ def run_mmdocrag_eval(args: argparse.Namespace) -> tuple[dict[str, Any], Path, P
             enable_generation=args.enable_generation,
             judge=judge,
         )
-    report["total_elapsed_ms"] = round((time.monotonic() - total_t0) * 1000.0, 1)
+    report["total_elapsed_ms"] = round((time.perf_counter() - total_t0) * 1000.0, 1)
 
     json_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2),

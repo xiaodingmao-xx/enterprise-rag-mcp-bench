@@ -85,10 +85,11 @@ class SparseRetriever:
             Dependencies can be injected for testing (with mocks) or for
             production use (with real implementations from factories).
         """
+        self.settings = settings
         self.bm25_indexer = bm25_indexer
         self.vector_store = vector_store
         self.default_collection = default_collection
-        
+
         # Extract default_top_k from settings if available
         self.default_top_k = default_top_k
         if settings is not None:
@@ -216,12 +217,14 @@ class SparseRetriever:
         request_context: Optional[RequestContext] = None,
         trace: Optional[Any] = None,
     ) -> List[RetrievalResult]:
-        from src.core.query_engine.tokenizer import DomainTokenizer
+        from src.core.query_engine.tokenizer import build_domain_tokenizer
 
         retrieval_filter = validate_retrieval_filter(filters)
         if request_context is not None:
             retrieval_filter = retrieval_filter.merge_with_request_context(request_context)
-        keywords = DomainTokenizer().tokenize(query)
+        # Must match the tokenizer the sparse index was written with; see
+        # create_sparse_indexer.
+        keywords = build_domain_tokenizer(self.settings).tokenize(query)
         if not keywords:
             return []
         results = self.retrieve(

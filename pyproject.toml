@@ -29,20 +29,22 @@ dependencies = [
     "langchain-text-splitters>=0.3.0",
     "chromadb>=0.4.0,<0.5.0",
     "numpy>=1.22.5,<2.0",
-    "mcp>=1.0.0",
+    "mcp>=1.0.0,<2.0.0",
     "fastapi>=0.110.0",
     "uvicorn>=0.27.0",
     "PyJWT>=2.8.0",
     "jieba>=0.42",
     "markitdown[pdf]>=0.1.0",
     "streamlit>=1.30.0",
-    "ragas>=0.1.0",
+    "ragas>=0.4.3,<0.5",
+    "langchain-community>=0.3.31,<0.4",
     "datasets>=2.0.0",
     "openai>=1.0",
     "pymupdf>=1.24",
     "pillow>=10.0",
     "beautifulsoup4>=4.12",
     "python-docx>=1.1",
+    "lancedb>=0.20,<0.30",
 ]
 
 [project.optional-dependencies]
@@ -57,6 +59,17 @@ ocr = [
 tables = [
     "pdfplumber>=0.11",
     "camelot-py>=0.11",
+]
+page-retrieval = [
+    "colpali-engine>=0.3.12,<0.4",
+    "torch>=2.2",
+    "transformers>=4.45",
+]
+video = [
+    "faster-whisper>=1.1,<2",
+    "ctranslate2>=4.0,<4.7",
+    "scenedetect>=0.6.4,<0.7",
+    "opencv-python>=4.8,<4.12",
 ]
 dev = [
     "pytest>=7.0",
@@ -82,8 +95,11 @@ markers = [
     "e2e: End-to-end tests (full system tests)",
     "llm: marks tests that require real LLM API calls (deselect with '-m \"not llm\"')",
     "slow: Slow tests that should be run less frequently",
+    "image: Tests covering image/multimodal handling",
 ]
-addopts = "-v --tb=short"
+# Bare `pytest` stays offline and free: live-API tests are marked `llm` and
+# deselected here. Run them explicitly with `pytest -m llm` (overrides this).
+addopts = "-v --tb=short -m \"not llm\""
 
 [tool.ruff]
 line-length = 100

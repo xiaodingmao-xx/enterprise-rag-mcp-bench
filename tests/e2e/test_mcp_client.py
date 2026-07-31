@@ -95,6 +95,14 @@ def _send_jsonrpc(
     responses: list[dict[str, Any]] = []
     stop_event = threading.Event()
 
+    def _drain_stderr() -> None:
+        """Drain server logs so a full stderr pipe cannot block JSON-RPC."""
+        if proc.stderr is None:
+            return
+        while not stop_event.is_set():
+            if not proc.stderr.readline():
+                break
+
     def _reader() -> None:
         """Read stdout lines in a daemon thread so timeout can interrupt."""
         while not stop_event.is_set():
@@ -112,7 +120,9 @@ def _send_jsonrpc(
                 responses.append(data)
 
     reader_thread = threading.Thread(target=_reader, daemon=True)
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
     reader_thread.start()
+    stderr_thread.start()
 
     # Wait until we have enough responses *or* timeout expires
     deadline = time.time() + timeout

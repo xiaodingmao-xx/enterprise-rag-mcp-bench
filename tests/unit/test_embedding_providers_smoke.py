@@ -6,9 +6,9 @@ using mocked HTTP responses to ensure reliable, fast, and offline testing.
 
 from __future__ import annotations
 
-import sys
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -23,28 +23,38 @@ from src.libs.embedding.openai_embedding import OpenAIEmbedding, OpenAIEmbedding
 
 @pytest.fixture
 def mock_settings_openai() -> Any:
-    """Create mock settings for OpenAI embedding."""
-    settings = Mock()
-    settings.embedding = Mock()
-    settings.embedding.provider = "openai"
-    settings.embedding.model = "text-embedding-3-small"
-    settings.embedding.dimensions = 1536
-    settings.embedding.base_url = None  # No base_url in settings by default
-    return settings
+    """Create explicit settings for OpenAI embedding."""
+    return SimpleNamespace(
+        embedding=SimpleNamespace(
+            provider="openai",
+            model="text-embedding-3-small",
+            dimensions=1536,
+            base_url=None,
+            api_key=None,
+            azure_endpoint=None,
+            api_version=None,
+            deployment_name=None,
+            max_batch_size=None,
+        )
+    )
 
 
 @pytest.fixture
 def mock_settings_azure() -> Any:
-    """Create mock settings for Azure embedding."""
-    settings = Mock()
-    settings.embedding = Mock()
-    settings.embedding.provider = "azure"
-    settings.embedding.model = "text-embedding-ada-002"
-    settings.embedding.deployment_name = "my-embedding-deployment"
-    settings.embedding.azure_endpoint = "https://my-resource.openai.azure.com/"
-    settings.embedding.api_version = "2024-02-01"
-    settings.embedding.dimensions = None
-    return settings
+    """Create explicit settings for Azure embedding."""
+    return SimpleNamespace(
+        embedding=SimpleNamespace(
+            provider="azure",
+            model="text-embedding-ada-002",
+            deployment_name="my-embedding-deployment",
+            azure_endpoint="https://my-resource.openai.azure.com/",
+            api_version="2024-02-01",
+            dimensions=None,
+            api_key=None,
+            base_url=None,
+            max_batch_size=None,
+        )
+    )
 
 
 @pytest.fixture
@@ -111,6 +121,61 @@ class TestOpenAIEmbedding:
         )
         
         assert embedding.base_url == "https://custom.api.com/v1"
+
+    @pytest.mark.parametrize("max_batch_size", [None, pytest.param("absent", id="absent")])
+    @pytest.mark.parametrize(
+        ("base_url", "expected"),
+        [
+            (None, OpenAIEmbedding.DEFAULT_OPENAI_MAX_BATCH_SIZE),
+            ("https://compatible.example/v1", OpenAIEmbedding.DEFAULT_COMPAT_MAX_BATCH_SIZE),
+        ],
+    )
+    def test_max_batch_size_defaults_when_absent_or_none(
+        self,
+        mock_settings_openai: Any,
+        max_batch_size: object,
+        base_url: str | None,
+        expected: int,
+    ) -> None:
+        """Absent and null batch settings use the endpoint-specific default."""
+        if max_batch_size == "absent":
+            delattr(mock_settings_openai.embedding, "max_batch_size")
+        else:
+            mock_settings_openai.embedding.max_batch_size = max_batch_size
+
+        embedding = OpenAIEmbedding(
+            mock_settings_openai,
+            api_key="test-key",
+            base_url=base_url,
+        )
+
+        assert embedding.max_batch_size == expected
+
+    def test_positive_integer_max_batch_size_is_used(
+        self, mock_settings_openai: Any
+    ) -> None:
+        """A positive integer batch setting overrides provider defaults."""
+        mock_settings_openai.embedding.max_batch_size = 32
+
+        embedding = OpenAIEmbedding(mock_settings_openai, api_key="test-key")
+
+        assert embedding.max_batch_size == 32
+
+    @pytest.mark.parametrize(
+        "invalid_value",
+        ["32", "invalid", 0, -1, True, 1.5],
+    )
+    def test_invalid_max_batch_size_raises(
+        self, mock_settings_openai: Any, invalid_value: object
+    ) -> None:
+        """Non-integers and non-positive integers violate the settings contract."""
+        mock_settings_openai.embedding.max_batch_size = invalid_value
+
+        with pytest.raises(
+            ValueError,
+            match="embedding.max_batch_size must be a positive integer",
+        ):
+            OpenAIEmbedding(mock_settings_openai, api_key="test-key")
     
     @patch('openai.OpenAI')
     def test_embed_success(

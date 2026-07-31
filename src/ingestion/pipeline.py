@@ -46,6 +46,9 @@ from src.ingestion.chunking.document_chunker import DocumentChunker
 from src.ingestion.transform.chunk_refiner import ChunkRefiner
 from src.ingestion.transform.metadata_enricher import MetadataEnricher
 from src.ingestion.transform.image_captioner import ImageCaptioner
+from src.ingestion.transform.image_embedder import ImageEmbedder
+from src.ingestion.transform.page_embedder import PageEmbedder
+from src.ingestion.transform.video_metadata import annotate_video_chunks
 from src.ingestion.embedding.dense_encoder import DenseEncoder
 from src.ingestion.embedding.sparse_encoder import SparseEncoder
 from src.ingestion.embedding.batch_processor import BatchProcessor, BatchResult
@@ -268,6 +271,15 @@ class IngestionPipeline:
             db_path=str(resolve_path("data/db/image_index.db")),
             images_root=str(resolve_path("data/images"))
         )
+        self.image_embedder = ImageEmbedder.from_settings(
+            settings,
+            collection=collection,
+            image_storage=self.image_storage,
+        )
+        self.page_embedder = PageEmbedder.from_settings(
+            settings,
+            collection=collection,
+        )
         self.audit_log_store = SQLiteAuditLogStore("./data/db/ingestion_audit.db")
         self.document_version_store = SQLiteDocumentVersionStore(
             "./data/db/document_versions.db",
@@ -464,11 +476,11 @@ class IngestionPipeline:
             logger.info("\n📋 Stage 1: File Integrity Check")
             _notify("integrity", 1)
             
-            _t0 = time.monotonic()
+            _t0 = time.perf_counter()
             file_hash = self.integrity_checker.compute_sha256(str(file_path))
             logger.info(f"  File hash: {file_hash[:16]}...")
             
-            if not self.force and self.integrity_checker.should_skip(file_hash):
+            if not self.force and self.integrity_checker.should_skip(file_hash, self.collection):
                 logger.info(f"  ⏭️  File already processed, skipping (use force=True to reprocess)")
                 integrity_data = {
                     "method": "sha256",
@@ -485,7 +497,7 @@ class IngestionPipeline:
                     trace.record_stage(
                         "integrity",
                         integrity_data,
-                        elapsed_ms=(time.monotonic() - _t0) * 1000.0,
+                        elapsed_ms=(time.perf_counter() - _t0) * 1000.0,
                     )
                 return PipelineResult(
                     success=True,
@@ -504,7 +516,7 @@ class IngestionPipeline:
                 trace.record_stage(
                     "integrity",
                     stages["integrity"],
-                    elapsed_ms=(time.monotonic() - _t0) * 1000.0,
+                    elapsed_ms=(time.perf_counter() - _t0) * 1000.0,
                 )
             logger.info("  ✓ File needs processing")
             
@@ -514,7 +526,7 @@ class IngestionPipeline:
             logger.info("\n🔎 Stage 2: Document Quality Check")
             _notify("quality", 2)
 
-            _t0 = time.monotonic()
+            _t0 = time.perf_counter()
             quality_checker = getattr(self, "document_quality_checker", None)
             if file_path.suffix.lower() != ".pdf":
                 quality_report = DocumentQualityReport(
@@ -532,7 +544,7 @@ class IngestionPipeline:
                     reason="checker_unavailable",
                     file_path=str(file_path),
                 )
-            _elapsed = (time.monotonic() - _t0) * 1000.0
+            _elapsed = (time.perf_counter() - _t0) * 1000.0
 
             quality_data = quality_report.to_dict()
             quality_data["method"] = "pdf_quality_checker"
@@ -584,6 +596,7 @@ class IngestionPipeline:
                     file_hash,
                     str(file_path),
                     DOCUMENT_QUALITY_REJECTION_MESSAGE,
+                    self.collection,
                 )
                 return PipelineResult(
                     success=False,
@@ -599,11 +612,11 @@ class IngestionPipeline:
             logger.info("\n📄 Stage 3: Document Loading")
             _notify("load", 3)
             
-            _t0 = time.monotonic()
+            _t0 = time.perf_counter()
             get_loader = getattr(self, "_get_loader_for_file", None)
             loader = get_loader(file_path) if callable(get_loader) else self.loader
             document = loader.load(str(file_path))
-            _elapsed = (time.monotonic() - _t0) * 1000.0
+            _elapsed = (time.perf_counter() - _t0) * 1000.0
             
             text_preview = document.text[:200].replace('\n', ' ') + "..." if len(document.text) > 200 else document.text
             image_count = len(document.metadata.get("images", []))
@@ -726,9 +739,10 @@ class IngestionPipeline:
             logger.info("\n✂️  Stage 4: Document Chunking")
             _notify("split", 4)
             
-            _t0 = time.monotonic()
+            _t0 = time.perf_counter()
             chunks = self.chunker.split_document(document)
-            _elapsed = (time.monotonic() - _t0) * 1000.0
+            annotate_video_chunks(document, chunks)
+            _elapsed = (time.perf_counter() - _t0) * 1000.0
 
             for chunk in chunks:
                 chunk.metadata.update(acl_metadata)
@@ -770,7 +784,7 @@ class IngestionPipeline:
             
             # 4a: Chunk Refinement
             logger.info("  4a. Chunk Refinement...")
-            _t0_transform = time.monotonic()
+            _t0_transform = time.perf_counter()
             # snapshot before refinement
             _pre_refine_texts = {c.id: c.text for c in chunks}
             chunks = self.chunk_refiner.transform(chunks, trace)
@@ -788,6 +802,7 @@ class IngestionPipeline:
             # 4c: Image Captioning
             logger.info("  4c. Image Captioning...")
             chunks = self.image_captioner.transform(chunks, trace)
+            annotate_video_chunks(document, chunks)
             captioned = sum(1 for c in chunks if c.metadata.get("image_captions"))
             logger.info(f"      Chunks with captions: {captioned}")
 
@@ -805,7 +820,7 @@ class IngestionPipeline:
                 "metadata_enricher": {"llm": enriched_by_llm, "rule": enriched_by_rule},
                 "image_captioner": {"captioned_chunks": captioned}
             }
-            _elapsed_transform = (time.monotonic() - _t0_transform) * 1000.0
+            _elapsed_transform = (time.perf_counter() - _t0_transform) * 1000.0
             if trace is not None:
                 trace.record_stage("transform", {
                     "method": "refine+enrich+caption",
@@ -837,13 +852,13 @@ class IngestionPipeline:
             _notify("embed", 6)
             
             # Process through BatchProcessor
-            _t0 = time.monotonic()
+            _t0 = time.perf_counter()
             process_embeddings = getattr(self, "_process_embeddings", None)
             if callable(process_embeddings):
                 batch_result = process_embeddings(chunks, trace)
             else:
                 batch_result = self.batch_processor.process(chunks, trace)
-            _elapsed = (time.monotonic() - _t0) * 1000.0
+            _elapsed = (time.perf_counter() - _t0) * 1000.0
             
             dense_vectors = batch_result.dense_vectors
             sparse_stats = batch_result.sparse_stats
@@ -912,8 +927,8 @@ class IngestionPipeline:
                 upload_config.get("storage_lock_scope", "collection"),
             )
             _storage_lock.acquire()
-            _t0_storage = time.monotonic()
-            _t0_chroma = time.monotonic()
+            _t0_storage = time.perf_counter()
+            _t0_chroma = time.perf_counter()
             delete_existing = getattr(self, "_delete_existing_vectors_for_source", None)
             if callable(delete_existing):
                 deleted_vector_count = delete_existing(str(file_path), trace=trace)
@@ -921,7 +936,7 @@ class IngestionPipeline:
                 deleted_vector_count = 0
             vector_ids = self.vector_upserter.upsert(chunks, dense_vectors, trace)
             logger.info(f"      Stored {len(vector_ids)} vectors")
-            _elapsed_chroma = (time.monotonic() - _t0_chroma) * 1000.0
+            _elapsed_chroma = (time.perf_counter() - _t0_chroma) * 1000.0
             if trace is not None:
                 trace.record_stage("chroma_upsert", {
                     "method": "chroma_upsert",
@@ -940,7 +955,7 @@ class IngestionPipeline:
             # 7b: Sparse Index
             sparse_backend = get_sparse_backend(getattr(self, "settings", None))
             logger.info(f"  7b. Sparse Index ({sparse_backend})...")
-            _t0_sparse = time.monotonic()
+            _t0_sparse = time.perf_counter()
             sparse_indexer = getattr(
                 self,
                 "sparse_indexer",
@@ -957,14 +972,35 @@ class IngestionPipeline:
                     trace=trace,
                 )
             else:
-                source_hash = hashlib.sha256(str(file_path).encode("utf-8")).hexdigest()[:8]
+                # BM25Indexer drops stale postings by matching
+                # chunk_id.startswith(doc_id), and chunk IDs are built from the
+                # content hash -- so doc_id must be that hash. The old code
+                # passed a truncated hash of the file *path*, which never
+                # matched, leaving every previous ingest's postings in place.
+                #
+                # A changed file also needs its previous version cleared: the
+                # new content hash does not identify the old chunks either.
+                # (The FTS5 backend handles this by deleting on source_path.)
+                previous_hash = None
+                get_hash_by_path = getattr(self.integrity_checker, "get_hash_by_path", None)
+                if callable(get_hash_by_path):
+                    previous_hash = get_hash_by_path(str(file_path), self.collection)
+                if previous_hash and previous_hash != file_hash:
+                    try:
+                        sparse_indexer.remove_document(previous_hash, self.collection)
+                    except Exception:
+                        logger.warning(
+                            "Could not remove sparse postings for the previous version of %s",
+                            file_path,
+                            exc_info=True,
+                        )
                 sparse_indexer.add_documents(
                     sparse_stats,
                     collection=self.collection,
-                    doc_id=source_hash,
+                    doc_id=file_hash,
                     trace=trace,
                 )
-            _elapsed_sparse = (time.monotonic() - _t0_sparse) * 1000.0
+            _elapsed_sparse = (time.perf_counter() - _t0_sparse) * 1000.0
             if trace is not None:
                 trace.record_stage("sparse_index", {
                     "method": "sparse_index",
@@ -982,7 +1018,7 @@ class IngestionPipeline:
             # 7c: Register images in image storage index
             # Note: Images are already saved by PdfLoader, we just need to index them
             logger.info("  7c. Image Storage Index...")
-            _t0_image = time.monotonic()
+            _t0_image = time.perf_counter()
             images = document.metadata.get("images", [])
             for img in images:
                 img_path = Path(img["path"])
@@ -995,21 +1031,58 @@ class IngestionPipeline:
                         page_num=img.get("page", 0)
                     )
             logger.info(f"      Indexed {len(images)} images")
-            _elapsed_image = (time.monotonic() - _t0_image) * 1000.0
+            _elapsed_image = (time.perf_counter() - _t0_image) * 1000.0
             if trace is not None:
                 trace.record_stage("image_index", {
                     "method": "image_index",
                     "backend": "ImageStorage (JSON index)",
                     "count": len(images),
                 }, elapsed_ms=_elapsed_image)
+
+            vision_summary = None
+            image_embedder = getattr(self, "image_embedder", None)
+            if image_embedder is not None:
+                vision_summary = image_embedder.embed_registered_images(
+                    doc_hash=file_hash,
+                    chunks=chunks,
+                    chunk_ids=vector_ids,
+                    source_path=str(file_path),
+                    tenant_id=str(request_context.tenant_id or ""),
+                    acl_metadata=acl_metadata,
+                    trace=trace,
+                )
+                logger.info(
+                    "      Stored %s vision vectors (%s skipped)",
+                    vision_summary.indexed,
+                    vision_summary.failed,
+                )
+
+            page_summary = None
+            page_embedder = getattr(self, "page_embedder", None)
+            if page_embedder is not None and file_path.suffix.lower() == ".pdf":
+                page_summary = page_embedder.embed_pdf(
+                    pdf_path=str(file_path),
+                    doc_hash=file_hash,
+                    source_path=str(file_path),
+                    tenant_id=str(request_context.tenant_id or ""),
+                    acl_metadata=acl_metadata,
+                )
+                logger.info(
+                    "      Stored %s visual page vectors",
+                    page_summary.indexed,
+                )
             
             stages["storage"] = {
                 "vector_count": len(vector_ids),
                 "bm25_docs": len(sparse_stats),
                 "images_indexed": len(images),
+                "vision_vectors": vision_summary.indexed if vision_summary else 0,
+                "vision_embedding_failures": vision_summary.failed if vision_summary else 0,
+                "page_vectors": page_summary.indexed if page_summary else 0,
+                "page_embedding_failures": page_summary.failed if page_summary else 0,
                 "deleted_stale_vectors": deleted_vector_count,
             }
-            _elapsed_storage = (time.monotonic() - _t0_storage) * 1000.0
+            _elapsed_storage = (time.perf_counter() - _t0_storage) * 1000.0
             if trace is not None:
                 # Per-chunk storage mapping: chunk_id → vector_id
                 chunk_storage = [
@@ -1105,7 +1178,9 @@ class IngestionPipeline:
                 except Exception:
                     logger.exception("Failed to persist document version failure")
             if failed_hash:
-                self.integrity_checker.mark_failed(failed_hash, str(file_path), str(e))
+                self.integrity_checker.mark_failed(
+                    failed_hash, str(file_path), str(e), self.collection
+                )
             
             return PipelineResult(
                 success=False,

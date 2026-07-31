@@ -63,6 +63,13 @@ def main() -> None:
         layout="wide",
     )
 
+    # Gate before navigation: pages read across every tenant's data and one of
+    # them can wipe all of it, so nothing may render until access is granted.
+    from src.observability.dashboard.auth import require_access
+
+    if not require_access():
+        return
+
     nav = st.navigation(pages)
     nav.run()
 

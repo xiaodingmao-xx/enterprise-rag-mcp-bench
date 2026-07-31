@@ -16,15 +16,69 @@ class OCRParser(BaseParser):
     WARNING_DEPENDENCY_MISSING = "OCR_DEPENDENCY_MISSING"
     WARNING_FAILED = "OCR_FAILED"
 
-    def __init__(self, *, languages: List[str] | None = None, min_confidence: float = 0.60) -> None:
+    def __init__(
+        self,
+        *,
+        languages: List[str] | None = None,
+        min_confidence: float = 0.60,
+        backend: str = "tesseract",
+        bailian_ocr: Any = None,
+    ) -> None:
         self.languages = list(languages or ["eng"])
         self.min_confidence = float(min_confidence)
+        self.backend = backend
+        self.bailian_ocr = (
+            bailian_ocr
+            if bailian_ocr is not None or backend != "bailian_free_tier"
+            else self._build_bailian_ocr()
+        )
         self.last_confidence = 0.0
         self.last_warnings: List[str] = []
 
     @property
     def available(self) -> bool:
+        if self.backend == "bailian_free_tier":
+            return self.bailian_ocr is not None
         return bool(importlib.util.find_spec("pytesseract") and importlib.util.find_spec("PIL"))
+
+    @staticmethod
+    def _build_bailian_ocr() -> Any:
+        from datetime import datetime, timezone
+
+        from src.core.settings import load_settings
+        from src.libs.model_routing import (
+            FreeTierCandidate,
+            FreeTierCapability,
+            FreeTierModelRouter,
+            FreeTierStateStore,
+        )
+        from src.libs.parser.bailian_ocr import BailianOCR
+
+        settings = load_settings()
+        free_tier = settings.bailian_free_tier
+        if not free_tier.enabled:
+            raise ValueError("Bailian free-tier routing is disabled")
+        if not free_tier.api_key:
+            raise ValueError("Bailian free-tier API key is not configured")
+        candidates = tuple(
+            FreeTierCandidate(
+                model=item.model,
+                expires_at=item.expires_at,
+                confirmed_free_tier_only=item.confirmed_free_tier_only,
+                dimensions=item.dimensions,
+            )
+            for item in free_tier.ocr.models
+        )
+        router = FreeTierModelRouter(
+            {FreeTierCapability.OCR: candidates},
+            state=FreeTierStateStore(free_tier.exhausted_state_path),
+            now=lambda: datetime.now(timezone.utc),
+        )
+        return BailianOCR(
+            router=router,
+            base_url=free_tier.base_url,
+            api_key=free_tier.api_key,
+        )
 
     def parse(self, file_path: str | Path, **kwargs: Any) -> ParsedDocument:
         path = Path(file_path).resolve()
@@ -99,6 +153,12 @@ class OCRParser(BaseParser):
     ) -> Tuple[List[Block], float, List[str]]:
         if not self.available:
             return [], 0.0, [self.WARNING_DEPENDENCY_MISSING]
+        if self.backend == "bailian_free_tier":
+            return self._parse_page_with_bailian(
+                pdf_page,
+                page_number=page_number,
+                document_id=document_id,
+            )
         try:
             import fitz
             from PIL import Image as PILImage
@@ -160,6 +220,44 @@ class OCRParser(BaseParser):
             average = sum(confidence_values) / len(confidence_values) if confidence_values else 0.0
             warnings = ["OCR_LOW_CONFIDENCE"] if average < self.min_confidence else []
             return blocks, average, warnings
+        except Exception:
+            return [], 0.0, [self.WARNING_FAILED]
+
+    def _parse_page_with_bailian(
+        self,
+        pdf_page: Any,
+        *,
+        page_number: int,
+        document_id: str,
+    ) -> Tuple[List[Block], float, List[str]]:
+        try:
+            import fitz
+
+            pixmap = pdf_page.get_pixmap(
+                matrix=fitz.Matrix(2.0, 2.0),
+                alpha=False,
+            )
+            result = self.bailian_ocr.recognize_bytes(
+                pixmap.tobytes("png"),
+                mime_type="image/png",
+            )
+            text = str(result.text).strip()
+            if not text:
+                return [], 0.0, ["OCR_LOW_CONFIDENCE"]
+            block = Block(
+                block_id=f"{document_id}_p{page_number}_ocr1",
+                block_type="paragraph",
+                text=text,
+                page_number=page_number,
+                confidence=1.0,
+                reading_order_index=0,
+                metadata={
+                    "extraction_method": "ocr",
+                    "ocr_backend": "bailian_free_tier",
+                    "ocr_model": result.model,
+                },
+            )
+            return [block], 1.0, []
         except Exception:
             return [], 0.0, [self.WARNING_FAILED]
 

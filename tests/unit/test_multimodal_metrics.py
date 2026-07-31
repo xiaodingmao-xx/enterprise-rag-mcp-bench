@@ -7,6 +7,7 @@ import pytest
 from src.core.types import RetrievalResult
 from src.observability.evaluation.multimodal_metrics import (
     evaluate_multimodal_at_k,
+    image_evidence_recall_at_k,
     image_hit_at_k,
     modality_recall_at_k,
     table_hit_at_k,
@@ -73,3 +74,34 @@ def test_metric_bundle_uses_snake_case_names_with_k() -> None:
         "modality_recall@2": pytest.approx(1.0),
         "table_hit@2": pytest.approx(1.0),
     }
+
+
+def test_image_evidence_recall_matches_exact_image_id_or_source_path() -> None:
+    results = [
+        _result("c1", {"image_id": "wrong", "source_path": "figures/other.png"}),
+        _result("c2", {"image_id": "img-target", "source_path": "figures/chart.png"}),
+    ]
+
+    assert image_evidence_recall_at_k(
+        results,
+        expected_image_ids=["img-target", "img-missing"],
+        expected_image_sources=[],
+        k=2,
+    ) == pytest.approx(0.5)
+    assert image_evidence_recall_at_k(
+        results,
+        expected_image_ids=[],
+        expected_image_sources=["FIGURES\\CHART.PNG"],
+        k=2,
+    ) == 1.0
+
+
+def test_image_evidence_recall_does_not_accept_unrelated_image_proxy() -> None:
+    results = [_result("c1", {"has_image": True, "image_id": "unrelated"})]
+
+    assert image_evidence_recall_at_k(
+        results,
+        expected_image_ids=["target"],
+        expected_image_sources=[],
+        k=1,
+    ) == 0.0

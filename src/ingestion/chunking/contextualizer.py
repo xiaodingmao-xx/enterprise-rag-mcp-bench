@@ -61,7 +61,7 @@ class LLMContextualizer:
             return self.fallback.add_context(document_context, section_context, chunk_text)
         prompt = f"Document: {document_context}\nSection: {section_context}\nChunk: {chunk_text}"
         prompt = prompt[: self.token_budget * 4]
-        started = time.monotonic()
+        started = time.perf_counter()
         executor = ThreadPoolExecutor(max_workers=1)
         try:
             future = executor.submit(self.llm, prompt)
@@ -82,7 +82,7 @@ class LLMContextualizer:
             self.last_fallback = True
             return self.fallback.add_context(document_context, section_context, chunk_text)
         finally:
-            self._last_latency_ms = (time.monotonic() - started) * 1000.0
+            self._last_latency_ms = (time.perf_counter() - started) * 1000.0
             executor.shutdown(wait=False, cancel_futures=True)
 
     @property

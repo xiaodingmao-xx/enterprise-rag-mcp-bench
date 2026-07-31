@@ -124,7 +124,7 @@ class TraceContext:
 
     def finish(self, *, status: Optional[str] = None, error_code: Optional[str] = None) -> None:
         """Mark the trace as finished and record wall-clock end time."""
-        self._finish_mono = time.monotonic()
+        self._finish_mono = time.perf_counter()
         self.finished_at = datetime.now(timezone.utc).isoformat()
         if status:
             self.status = status
@@ -153,7 +153,7 @@ class TraceContext:
                 raise KeyError(f"Stage '{stage_name}' has no recorded timing")
             return self._stage_timings[stage_name]
 
-        end = self._finish_mono if self._finish_mono is not None else time.monotonic()
+        end = self._finish_mono if self._finish_mono is not None else time.perf_counter()
         return (end - self._start_mono) * 1000.0
 
     # ---- serialisation ------------------------------------------------

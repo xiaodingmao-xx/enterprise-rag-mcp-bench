@@ -61,9 +61,9 @@ class AnswerGenerator:
         prompt = self.build_prompt(query, contexts, answer_style, language)
         messages = [Message(role="user", content=prompt)]
 
-        started = time.monotonic()
+        started = time.perf_counter()
         response = llm.chat(messages, trace=trace, timeout=self.timeout_seconds)
-        elapsed_ms = (time.monotonic() - started) * 1000.0
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
         return GeneratedAnswer(answer=response.content.strip(), llm_latency_ms=elapsed_ms)
 
     async def agenerate(

@@ -133,21 +133,25 @@ class RRFFusion:
         # Step 1: Calculate RRF scores for each unique chunk
         rrf_scores: Dict[str, float] = {}
         chunk_data: Dict[str, RetrievalResult] = {}  # Preserve text/metadata
-        
+        best_native_scores: Dict[str, float] = {}  # Best pre-fusion score per chunk
+
         for list_idx, ranking_list in enumerate(non_empty_lists):
             for rank, result in enumerate(ranking_list, start=1):
                 chunk_id = result.chunk_id
-                
+
                 # Calculate RRF contribution: 1 / (k + rank)
                 rrf_contribution = 1.0 / (self.k + rank)
-                
+
                 # Accumulate scores
                 if chunk_id not in rrf_scores:
                     rrf_scores[chunk_id] = 0.0
                     # Store first occurrence's data (text, metadata)
                     chunk_data[chunk_id] = result
-                
+
                 rrf_scores[chunk_id] += rrf_contribution
+                native_score = float(result.score or 0.0)
+                if native_score > best_native_scores.get(chunk_id, float("-inf")):
+                    best_native_scores[chunk_id] = native_score
         
         logger.debug(f"Computed RRF scores for {len(rrf_scores)} unique chunks")
         
@@ -155,15 +159,22 @@ class RRFFusion:
         fused_results = []
         for chunk_id, rrf_score in rrf_scores.items():
             original = chunk_data[chunk_id]
+            metadata = original.metadata.copy()
+            # RRF scores live on a rank-derived scale (max = num_lists/(k+1),
+            # i.e. ~0.033 for two lists at k=60) and are not comparable with the
+            # route-native scores. Preserve the best native score so downstream
+            # consumers that reason about absolute relevance -- sufficiency
+            # assessment, confidence scoring -- have a [0,1]-style value to use.
+            metadata["original_score"] = best_native_scores[chunk_id]
             fused_results.append(
                 RetrievalResult(
                     chunk_id=chunk_id,
                     score=rrf_score,
                     text=original.text,
-                    metadata=original.metadata.copy(),
+                    metadata=metadata,
                 )
             )
-        
+
         # Step 3: Sort by RRF score (descending), then by chunk_id for stability
         fused_results.sort(key=lambda r: (-r.score, r.chunk_id))
         
@@ -251,27 +262,34 @@ class RRFFusion:
         # Calculate weighted RRF scores
         rrf_scores: Dict[str, float] = {}
         chunk_data: Dict[str, RetrievalResult] = {}
-        
+        best_native_scores: Dict[str, float] = {}
+
         for list_idx, (ranking_list, weight) in enumerate(zip(non_empty_lists, filtered_weights)):
             for rank, result in enumerate(ranking_list, start=1):
                 chunk_id = result.chunk_id
-                
+
                 # Weighted RRF contribution
                 rrf_contribution = weight * (1.0 / (self.k + rank))
-                
+
                 if chunk_id not in rrf_scores:
                     rrf_scores[chunk_id] = 0.0
                     chunk_data[chunk_id] = result
-                
+
                 rrf_scores[chunk_id] += rrf_contribution
-        
-        # Create and sort results
+                native_score = float(result.score or 0.0)
+                if native_score > best_native_scores.get(chunk_id, float("-inf")):
+                    best_native_scores[chunk_id] = native_score
+
+        # Create and sort results. See fuse() for why original_score is kept.
         fused_results = [
             RetrievalResult(
                 chunk_id=chunk_id,
                 score=rrf_score,
                 text=chunk_data[chunk_id].text,
-                metadata=chunk_data[chunk_id].metadata.copy(),
+                metadata={
+                    **chunk_data[chunk_id].metadata,
+                    "original_score": best_native_scores[chunk_id],
+                },
             )
             for chunk_id, rrf_score in rrf_scores.items()
         ]

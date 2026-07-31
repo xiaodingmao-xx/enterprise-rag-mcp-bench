@@ -40,6 +40,7 @@ class PdfParser(BaseParser):
         self.ocr_parser = ocr_parser or OCRParser(
             languages=[str(item) for item in self.ocr_config.get("languages", ["eng"])],
             min_confidence=float(self.ocr_config.get("min_ocr_confidence", 0.60)),
+            backend=str(self.ocr_config.get("backend", "tesseract")),
         )
         self.layout_parser = layout_parser or LayoutParser(
             extract_images=self.extract_images and bool(self.layout_config.get("extract_images", True)),

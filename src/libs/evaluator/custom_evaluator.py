@@ -76,6 +76,14 @@ class CustomEvaluator(BaseEvaluator):
 
         results: Dict[str, float] = {}
 
+        # Without ground truth these metrics are undefined, not zero. Reporting
+        # 0.0 made "nobody supplied an answer key" indistinguishable from "the
+        # retriever found nothing relevant" -- and every shipped golden case
+        # had an empty answer key, so a scored-zero column was exactly what the
+        # dashboard showed.
+        if not ground_truth_ids:
+            return results
+
         if "hit_rate" in self.metrics:
             results["hit_rate"] = self._compute_hit_rate(retrieved_ids, ground_truth_ids)
         if "mrr" in self.metrics:
@@ -128,14 +136,20 @@ class CustomEvaluator(BaseEvaluator):
                         f"Expected one of {', '.join(self._ID_FIELDS)}"
                     )
                 continue
-            if hasattr(item, "id"):
-                ids.append(str(getattr(item, "id")))
-                continue
-
-            raise ValueError(
-                f"Unable to extract id from {label}[{index}] of type "
-                f"{type(item).__name__}"
-            )
+            # Objects get the same field list as dicts. Checking only `id`
+            # meant RetrievalResult -- what every retriever in this project
+            # actually returns -- raised below, so chunk-level IR metrics
+            # could never be computed against real retrieval output.
+            for field in self._ID_FIELDS:
+                value = getattr(item, field, None)
+                if value is not None:
+                    ids.append(str(value))
+                    break
+            else:
+                raise ValueError(
+                    f"Unable to extract id from {label}[{index}] of type "
+                    f"{type(item).__name__}"
+                )
 
         return ids
 

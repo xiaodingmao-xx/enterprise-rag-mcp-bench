@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "fix/**", "feat/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  tests:
+    name: Tests (offline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      # addopts in pyproject carries -m "not llm", so the complete offline
+      # suite is safe to run without external provider credentials.
+      - name: Run tests
+        run: python -m pytest -q
+
+  lint-blocking:
+    name: Lint (correctness rules)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install ruff
+        run: pip install ruff
+
+      # Only the rules that catch real defects: undefined names, redefinitions,
+      # syntax errors. These are at zero, so this gate is meaningful. The wider
+      # style backlog is reported by the advisory job below rather than blocking
+      # every branch on 8k pre-existing findings.
+      - name: Ruff (undefined names, redefinitions, syntax)
+        run: ruff check . --select F821,F811,E9
+
+  quality-report:
+    name: Quality backlog (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      # Advisory only: ~8.4k ruff findings (mostly trailing whitespace and
+      # pre-PEP-585 annotations) and ~181 mypy errors. Printed so the trend is
+      # visible in every run; blocking on them today would just teach everyone
+      # to ignore a red check.
+      - name: Ruff summary
+        run: ruff check . --statistics || true
+
+      - name: Mypy summary
+        run: mypy src/ || true
